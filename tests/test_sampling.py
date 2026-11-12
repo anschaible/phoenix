@@ -1,12 +1,16 @@
 import numpy as np
 import jax
 import jax.numpy as jnp
+import pytest
 
 from phoenix.distribution_functions.sampling import (
     soft_acceptance,
     sample_df_potential,
     sample_df_importance,
+    effective_sample_size,
 )
+from phoenix.distribution_functions.disk import f_disc_from_params, qdf_proposal
+from phoenix.potentials.potentials import nfw_potential, miyamoto_nagai_potential
 from jax import random, vmap
 
 
@@ -221,3 +225,92 @@ def test_sample_df_importance_is_unbiased_against_known_mean():
         )
         got = float(jnp.sum(w * cand[:, 0]) / jnp.sum(w))
         assert abs(got - s_true) / s_true < 0.15, (proposal, got)
+
+
+# ==============================================================================
+# sample_df_importance with a custom proposal, effective_sample_size
+# ==============================================================================
+def _exponential_proposal(scale):
+    """Independent exponentials with mean `scale` in each action, as a proposal function."""
+    def sample(key, n):
+        J = random.exponential(key, shape=(n, 3)) * scale
+        return J, jnp.sum(-J / scale - jnp.log(scale), axis=1)
+    return sample
+
+
+def test_sample_df_importance_needs_scales_or_proposal():
+    with pytest.raises(ValueError):
+        sample_df_importance(df=_simple_df, key=random.PRNGKey(0), params={},
+                             Phi_xyz=_flat_potential, theta=(), n_candidates=10)
+
+
+def test_sample_df_importance_custom_proposal_is_unbiased():
+    """A custom proposal is used as given (it overrides J_scales) and the weighted mean
+    of J_r recovers the analytic value, as for the built-in exponential proposal."""
+    s_true = 30.0
+
+    def df(Jr, Jz, Jphi, Phi, theta, params):
+        return jnp.exp(-Jr / params['s']) * jnp.exp(-Jz) * jnp.exp(-Jphi)
+
+    proposal = _exponential_proposal(40.0)
+    cand, w = sample_df_importance(
+        df=df, key=random.PRNGKey(3), params={'s': s_true},
+        Phi_xyz=_flat_potential, theta=(), n_candidates=60_000,
+        J_scales=(1.0, 1.0, 1.0), proposal=proposal,
+    )
+    np.testing.assert_allclose(cand, proposal(random.PRNGKey(3), 60_000)[0])
+    got = float(jnp.sum(w * cand[:, 0]) / jnp.sum(w))
+    assert abs(got - s_true) / s_true < 0.15, got
+
+
+def test_effective_sample_size_limits():
+    assert np.isclose(float(effective_sample_size(jnp.ones(100))), 100.0)
+    assert np.isclose(float(effective_sample_size(jnp.array([0.0, 0.0, 5.0]))), 1.0)
+
+
+# ==============================================================================
+# disk.qdf_proposal
+# ==============================================================================
+def _disk_potential(x, y, z):
+    return nfw_potential(x, y, z, 1e12, 20.0) + miyamoto_nagai_potential(x, y, z, 5e10, 3.0, 0.3)
+
+
+# Parameters of notebooks/distribution_function_disk.ipynb
+QDF_PARAMS = dict(R0=8.0, Rd=3.0, Sigma0=1000.0, RsigR=6.0, RsigZ=6.0,
+                  sigmaR0_R0=35.0, sigmaz0_R0=20.0, L0=10.0, Rinit_for_Rc=8.0)
+
+
+def test_qdf_proposal_is_efficient_and_consistent():
+    """The qDF-shaped proposal keeps the weights close to uniform (high ESS), and two
+    different Lz proposals must give the same weighted mean Lz."""
+    n = 20_000
+    means = []
+    for shape in (1.5, 2.0):
+        proposal = qdf_proposal(_disk_potential, (), QDF_PARAMS, Lz_shape=shape)
+        cand, log_q = proposal(random.PRNGKey(3), n)
+        assert np.all(np.isfinite(np.asarray(log_q)))
+        assert np.all(np.asarray(cand) > 0.0)
+        cand, w = sample_df_importance(
+            df=f_disc_from_params, key=random.PRNGKey(3), params=QDF_PARAMS,
+            Phi_xyz=_disk_potential, theta=(), n_candidates=n, proposal=proposal)
+        assert float(effective_sample_size(w)) / n > 0.5
+        means.append(float(jnp.sum(w * cand[:, 2]) / jnp.sum(w)))
+    assert np.isclose(means[0], means[1], rtol=0.02), means
+
+
+def test_qdf_proposal_gradient_matches_finite_difference():
+    """The proposal is held fixed, so the gradient of a weighted moment flows through
+    the DF only and must match a finite difference."""
+    proposal = qdf_proposal(_disk_potential, (), QDF_PARAMS)
+
+    def mean_Lz(Rd):
+        p = dict(QDF_PARAMS, Rd=Rd)
+        cand, w = sample_df_importance(
+            df=f_disc_from_params, key=random.PRNGKey(4), params=p,
+            Phi_xyz=_disk_potential, theta=(), n_candidates=20_000, proposal=proposal)
+        return jnp.sum(w * cand[:, 2]) / jnp.sum(w)
+
+    grad = float(jax.grad(mean_Lz)(3.0))
+    fd = float((mean_Lz(3.05) - mean_Lz(2.95)) / 0.1)
+    assert np.isfinite(grad)
+    assert np.isclose(grad, fd, rtol=1e-2), (grad, fd)

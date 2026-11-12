@@ -4,9 +4,10 @@ from jax.typing import ArrayLike
 from jaxtyping import Array, Float, jaxtyped
 from typing import Dict, Callable
 import functools
+from jax.scipy.stats import gamma as gamma_dist
 
 # Import frequencies from your Phoenix package
-from phoenix.distribution_functions.frequencies import Omega, kappa, nu, Rc_from_Lz
+from phoenix.distribution_functions.frequencies import Omega, kappa, nu, Rc_from_Lz, vcirc
 
 # ==============================================================================
 # DISK RADIAL PROFILES
@@ -107,3 +108,81 @@ def f_disc_from_params(Jr: ArrayLike, Jz: ArrayLike, Jphi: ArrayLike, Phi_xyz: C
         sigmaR0_R0=sigmaR0_R0, sigmaz0_R0=sigmaz0_R0,
         L0=L0, Rinit_for_Rc=Rinit_for_Rc,
     )
+
+
+# ==============================================================================
+# IMPORTANCE SAMPLING PROPOSAL FOR THE qDF
+# ==============================================================================
+def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
+                 Lz_shape: float = 2.0, Lz_scale: ArrayLike = None) -> Callable:
+    """
+    Importance-sampling proposal that follows the conditional structure of the quasi-isothermal DF.
+
+        Lz          ~ Gamma(Lz_shape, Lz_scale)
+        J_R | Lz    ~ Exponential(mean = sigma_R(Rc)^2 / kappa(Rc))
+        J_z | Lz    ~ Exponential(mean = sigma_z(Rc)^2 / nu(Rc))
+
+    with Rc = Rc(Lz). The exponential factors of the qDF cancel in f/q, so the importance
+    weights depend only on Lz and stay close to uniform (high effective sample size).
+
+    The proposal is a fixed reference density: ``params`` and ``theta`` enter through
+    ``stop_gradient``, so gradients of the weights with respect to the DF parameters come only
+    from the DF itself. Rebuild the proposal when the parameters change a lot (e.g. every few
+    optimisation steps) to keep the sampling efficient.
+
+    Parameters
+    ----------
+    Phi_xyz : Callable
+        Potential function Phi(x, y, z, *theta).
+    theta : tuple
+        Additional parameters for the potential.
+    params : dict
+        qDF parameters (same dictionary as for ``f_disc_from_params``).
+    Lz_shape : float, optional
+        Shape of the Gamma proposal for Lz. Default 2 (an exponential disk in a flat rotation
+        curve has Lz ~ Gamma(2, Rd * vc)).
+    Lz_scale : float, optional
+        Scale of the Gamma proposal for Lz. By default it is set so that the proposal has the
+        same mean Lz as the DF, using the Lz marginal of the qDF,
+        f(0, 0, Lz) * sigma_R^2 / kappa * sigma_z^2 / nu, on a grid up to 10 * Rd * vc(R0).
+
+    Returns
+    -------
+    proposal : Callable
+        Function (key, n) -> (candidates (n, 3) as (Jr, Jz, Lz), log_q (n,)).
+        Only prograde orbits (Lz > 0) are proposed.
+    """
+    params = {k: jax.lax.stop_gradient(jnp.asarray(v)) for k, v in params.items()}
+    theta = tuple(jax.lax.stop_gradient(jnp.asarray(t)) for t in theta)
+    R0, Rd = params["R0"], params["Rd"]
+    Rinit = params.get("Rinit_for_Rc", jnp.asarray(8.0))
+
+    def action_scales(Lz):
+        """Mean J_R and J_z of the qDF at fixed Lz (the exponential scales)."""
+        Rc = Rc_from_Lz(Phi_xyz, Lz, Rinit, *theta)
+        scale_R = sigmaR_of_Rc(Rc, R0, params["RsigR"], params["sigmaR0_R0"]) ** 2 / kappa(Phi_xyz, Rc, *theta)
+        scale_z = sigmaz_of_Rc(Rc, R0, params["RsigZ"], params["sigmaz0_R0"]) ** 2 / nu(Phi_xyz, Rc, *theta)
+        return scale_R, scale_z
+
+    if Lz_scale is None:
+        # Match the mean Lz of the qDF's Lz marginal  int f dJ_R dJ_z = f(0, 0, Lz) * scale_R * scale_z
+        Lz_grid = jnp.linspace(0.0, 10.0 * Rd * vcirc(Phi_xyz, R0, *theta), 513)[1:]
+        f0 = jax.vmap(lambda L: f_disc_from_params(0.0, 0.0, L, Phi_xyz, theta, params))(Lz_grid)
+        scale_R, scale_z = action_scales(Lz_grid)
+        marginal = f0 * scale_R * scale_z
+        Lz_scale = jnp.sum(marginal * Lz_grid) / jnp.sum(marginal) / Lz_shape
+
+    def sample(key: jax.Array, n: int):
+        k_L, k_R, k_z = jax.random.split(key, 3)
+        Lz = Lz_scale * jax.random.gamma(k_L, Lz_shape, shape=(n,))
+        scale_R, scale_z = action_scales(Lz)
+
+        JR = scale_R * jax.random.exponential(k_R, shape=(n,))
+        Jz = scale_z * jax.random.exponential(k_z, shape=(n,))
+
+        log_q = (gamma_dist.logpdf(Lz, Lz_shape, scale=Lz_scale)
+                 - jnp.log(scale_R) - JR / scale_R
+                 - jnp.log(scale_z) - Jz / scale_z)
+        return jnp.stack([JR, Jz, Lz], axis=1), log_q
+
+    return sample
