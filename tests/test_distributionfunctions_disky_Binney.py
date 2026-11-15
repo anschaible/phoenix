@@ -244,3 +244,12 @@ def test_autodiff_gradients(harmonic_params, disk_params):
     assert grads[0] < 0  # dDF/dJr
     assert grads[1] < 0  # dDF/dJz
     assert jnp.all(jnp.isfinite(grads))
+
+def test_df_retrograde_orbits_use_the_guiding_radius_of_abs_jphi(harmonic_params, disk_params):
+    """A retrograde orbit has the guiding radius of its prograde mirror image, so the qDF at
+    -J_phi differs from the one at +J_phi only by the rotation factor (1 + tanh(J_phi / L0)) / 2."""
+    L, L0 = 30.0, disk_params["L0"]
+    f_pro = f_disc_from_params(5.0, 2.0, L, harmonic_potential, harmonic_params, disk_params)
+    f_retro = f_disc_from_params(5.0, 2.0, -L, harmonic_potential, harmonic_params, disk_params)
+    expected = (1.0 - jnp.tanh(L / L0)) / (1.0 + jnp.tanh(L / L0))
+    assert jnp.isclose(f_retro / f_pro, expected, rtol=1e-4)

@@ -17,8 +17,9 @@ class FakeMapper:
     """Analytic, differentiable stand-in for `PhoenixMapper`.
 
     Produces a rotating disk-like population: the guiding radius grows with
-    J_phi, J_r drives an in-plane epicycle, J_z drives vertical motion, and the
-    circular speed depends on the (network-scaled) potential parameters.
+    |J_phi|, J_r drives an in-plane epicycle, J_z drives vertical motion, and the
+    circular speed depends on the (network-scaled) potential parameters. Orbits with
+    J_phi < 0 rotate the other way, as in the real surrogate.
     """
 
     def map_to_phase_space(self, actions, angles, potentials):
@@ -28,13 +29,15 @@ class FakeMapper:
         M_halo, M_disk, a_disk = potentials[:, 0], potentials[:, 2], potentials[:, 3]
 
         # Guiding radius (strictly positive) with a bounded epicyclic wobble.
-        R_g = 0.3 + 0.004 * Jphi * a_disk / 3.0
+        R_g = 0.3 + 0.004 * jnp.abs(Jphi) * a_disk / 3.0
         R = R_g * (1.0 + 0.2 * jnp.cos(th_r) * jnp.tanh(Jr / 100.0))
 
         z = 0.01 * Jz * jnp.sin(th_z)
 
-        # Circular speed rises with the enclosed mass and flattens beyond a_disk.
-        v_circ = 220.0 * jnp.sqrt(M_disk + 0.1 * M_halo) * R / (R + a_disk)
+        # Circular speed rises with the enclosed mass and flattens beyond a_disk;
+        # its sign is the sense of rotation.
+        sense = jnp.where(Jphi < 0, -1.0, 1.0)
+        v_circ = sense * 220.0 * jnp.sqrt(M_disk + 0.1 * M_halo) * R / (R + a_disk)
         v_R = 0.3 * Jr * jnp.sin(th_r)
         v_z = 0.3 * Jz * jnp.cos(th_z)
 

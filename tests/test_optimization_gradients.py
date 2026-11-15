@@ -184,10 +184,9 @@ def _jacobian_norms(fake_mapper, all_params, output):
 
 
 def test_df_parameters_reach_the_tracers_through_the_weights_only(fake_mapper, all_params):
-    """The candidate actions come from the (stop_gradient) proposal, so the DF parameters
-    move the weights but never the positions or velocities. (The bulge's prograde/
-    retrograde flip is taken about its weighted centroid; those centroid weights are
-    stop_gradient'ed too.)"""
+    """The candidate actions come from the (stop_gradient) proposal, and the bulge's sense
+    of rotation is drawn independently of the DF, so the DF parameters move the weights
+    but never the positions or velocities."""
     weights = _jacobian_norms(fake_mapper, all_params, lambda t: t[6] / 1e10)
     phase_space = _jacobian_norms(fake_mapper, all_params, lambda t: jnp.stack(t[:6]))
 

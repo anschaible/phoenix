@@ -1,8 +1,11 @@
-#This code is work done by Nihat Oguz
 """
-This module implements a differentiable sampling pipeline using a soft acceptance approach.
-A sigmoid function is applied to assign acceptance weights to candidate actions generated from the total DF. 
-These soft weights are used downstream to compute weighted mock observables or likelihoods.
+Differentiable sampling of action-space distribution functions.
+
+`sample_df_importance` is the method the pipeline uses: candidates from a proposal q, each
+with the weight f/q, which is unbiased for every weighted map the package computes. The
+soft-acceptance relaxation of rejection sampling, `sample_df_potential` (the first version,
+by Nihat Oguz), is kept to reproduce older results; it does not represent the DF faithfully
+(see `sample_df_importance`).
 """
 
 import jax

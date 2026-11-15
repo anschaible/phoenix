@@ -18,7 +18,9 @@ from jax.flatten_util import ravel_pytree
 
 from phoenix.optimization.observables import generate_edge_on_maps
 from phoenix.optimization.pipeline import (
+    DEFAULT_FROZEN_PARAMS,
     DEFAULT_PARAM_BOUNDS,
+    resolve_param_bounds,
     baryonic_potential_raw,
     data_fit_loss,
     fit,
@@ -814,7 +816,9 @@ def test_ml_ratios_do_not_touch_the_poisson_penalty(fake_mapper, all_params):
 
 def test_light_loss_is_exactly_zero_at_the_truth(fake_mapper, all_params):
     """The same seed/tracer trick as the mass case: a correctly specified Upsilon leaves
-    the truth an exact minimum of the data term."""
+    the truth an exact minimum of the data term. (Up to float32: the loss sees
+    exp(log(p)), which differs from p by ~1e-7, and the sigma map's variance amplifies that
+    to ~1e-10 in sparsely populated pixels.)"""
     pot, disk, bulge = all_params
     ml = (1.5, 4.5)
     obs = make_observation(fake_mapper, pot, disk, bulge, ml_ratios=ml, **CFG)
@@ -822,7 +826,7 @@ def test_light_loss_is_exactly_zero_at_the_truth(fake_mapper, all_params):
                           poisson_kwargs=POISSON_KW, **CFG)(params_to_log(pot, disk, bulge),
                                                             None)
     for value in _terms(aux):
-        assert value == pytest.approx(0.0, abs=1e-10)
+        assert value == pytest.approx(0.0, abs=1e-8)
 
 
 def test_mis_specified_ml_leaves_a_residual_at_the_truth(fake_mapper, all_params):
@@ -1010,3 +1014,78 @@ def test_fit_vi_builds_every_likelihood_from_the_initial_proposals(fake_mapper, 
     assert seen
     for proposal_pot, proposal_disk, proposal_bulge in seen:
         assert proposal_pot == start and proposal_disk == disk and proposal_bulge == bulge
+
+
+# ==============================================================================
+# error maps, default frozen parameters, training-box bounds
+# ==============================================================================
+def test_error_maps_turn_the_data_terms_into_chi2():
+    """With per-pixel errors each data term is the mean of (residual / error)^2; errors equal to
+    the default scales (1 dex, 200 km/s, 100 km/s) reproduce the default loss."""
+    rng = np.random.default_rng(0)
+    shape = (6, 6)
+    obs = {'mass': jnp.asarray(rng.uniform(1.0, 10.0, shape)),
+           'v_rot': jnp.asarray(rng.normal(0, 100, shape)), 'sigma': jnp.asarray(rng.uniform(20, 80, shape))}
+    model = {k: v * 1.1 + 2.0 for k, v in obs.items()}
+    errors = {'mass': jnp.full(shape, 0.05), 'v_rot': jnp.asarray(rng.uniform(3, 10, shape)),
+              'sigma': jnp.asarray(rng.uniform(3, 10, shape))}
+    m, v, s = data_fit_loss(model, obs, mass_floor=0.0, error_maps=errors)
+    dm = (jnp.log10(model['mass']) - jnp.log10(obs['mass'])) / errors['mass']
+    np.testing.assert_allclose(float(m), float(jnp.mean(dm**2)), rtol=1e-5)
+    np.testing.assert_allclose(float(v), float(jnp.mean(((model['v_rot'] - obs['v_rot']) / errors['v_rot'])**2)), rtol=1e-5)
+    np.testing.assert_allclose(float(s), float(jnp.mean(((model['sigma'] - obs['sigma']) / errors['sigma'])**2)), rtol=1e-5)
+
+    default = data_fit_loss(model, obs, mass_floor=0.0)
+    same = data_fit_loss(model, obs, mass_floor=0.0, error_maps={'mass': 1.0, 'v_rot': 200.0, 'sigma': 100.0})
+    np.testing.assert_allclose(np.asarray(default), np.asarray(same), rtol=1e-6)
+
+
+def test_error_maps_ignore_unobserved_pixels():
+    """Pixels outside the mask may carry any error, even 0, without affecting the loss."""
+    shape = (4, 4)
+    obs = {'mass': jnp.ones(shape), 'v_rot': jnp.zeros(shape), 'sigma': jnp.full(shape, 50.0)}
+    model = {'mass': jnp.ones(shape) * 2.0, 'v_rot': jnp.full(shape, 10.0), 'sigma': jnp.full(shape, 60.0)}
+    mask = jnp.zeros(shape, bool).at[:2].set(True)
+    err = {k: jnp.where(mask, 5.0, 0.0) for k in ('mass', 'v_rot', 'sigma')}
+    out = data_fit_loss(model, obs, mass_floor=0.0, mask=mask, error_maps=err)
+    assert all(np.isfinite(float(t)) for t in out)
+    np.testing.assert_allclose(float(out[1]), (10.0 / 5.0) ** 2, rtol=1e-6)
+
+
+def test_fit_freezes_the_non_identifiable_parameters_by_default(fake_mapper, all_params, obs_maps):
+    pot, disk, bulge = all_params
+    start = ({k: v * 1.2 for k, v in pot.items()}, {k: v * 1.2 for k, v in disk.items()},
+             {k: v * 1.2 for k, v in bulge.items()})
+    res = fit(fake_mapper, obs_maps, *start, n_steps=3, loss_weights=(1.0, 1.0, 1.0, 0.0), **CFG)
+    final = {**res['pot_params'], **res['disk_df_params'], **res['bulge_df_params']}
+    initial = {**start[0], **start[1], **start[2]}
+    for k in DEFAULT_FROZEN_PARAMS:
+        np.testing.assert_allclose(float(final[k]), initial[k], rtol=1e-5)
+    assert any(abs(float(final[k]) / initial[k] - 1) > 1e-4 for k in ('M_disk', 'Rd', 'J0_spheroid'))
+
+
+class _BoxMapper:
+    """A mapper that, like PhoenixMapper, reports the box of its training potentials."""
+    def __init__(self, inner, box):
+        self.inner, self.training_bounds = inner, box
+
+    def map_to_phase_space(self, actions, angles, potentials):
+        return self.inner.map_to_phase_space(actions, angles, potentials)
+
+
+def test_fits_are_bounded_to_the_surrogate_training_box(fake_mapper, all_params, obs_maps):
+    """Without explicit bounds the potential stays inside `mapper.training_bounds`; the other
+    groups keep DEFAULT_PARAM_BOUNDS."""
+    pot, disk, bulge = all_params
+    box = {'M_halo': (9e11, 1.1e12), 'a_halo': (19.0, 21.0), 'M_disk': (4.9e10, 5.05e10),
+           'a_disk': (2.9, 3.1), 'b_disk': (0.29, 0.31), 'M_bulge': (9e9, 1.1e10), 'a_bulge': (0.9, 1.1)}
+    mapper = _BoxMapper(fake_mapper, box)
+    bounds = resolve_param_bounds(mapper)
+    assert bounds['pot'] == box and bounds['disk'] == DEFAULT_PARAM_BOUNDS['disk']
+    assert resolve_param_bounds(fake_mapper) is DEFAULT_PARAM_BOUNDS
+    assert resolve_param_bounds(mapper, DEFAULT_PARAM_BOUNDS) is DEFAULT_PARAM_BOUNDS
+
+    res = fit(mapper, obs_maps, pot, disk, bulge, n_steps=5, learning_rate=0.5,
+              loss_weights=(1.0, 1.0, 1.0, 0.0), **CFG)
+    for k, (lo, hi) in box.items():
+        assert lo * (1 - 1e-5) <= float(res['pot_params'][k]) <= hi * (1 + 1e-5), k

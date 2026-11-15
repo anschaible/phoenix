@@ -300,19 +300,42 @@ def test_penalty_match_kernel_accepts_an_explicit_bandwidth():
 
 def test_density_grids_are_what_the_penalty_compares():
     """`poisson_density_grids` exposes the two densities; recomputing the shape-only
-    log-MSE from them must give the penalty."""
+    log-MSE from them, with the smooth pixel weights sigmoid(log10(rho / floor) / 0.1), must
+    give the penalty, and with mask_softness_dex=0 the hard-mask mean."""
     x, y, z, w = _plummer_sphere(n=1500)
     kw = dict(grid_size=10, match_kernel=True, n_quad=3)
     rho_t, rho_a, xc, zc = poisson_density_grids(x, y, z, w, plummer_potential,
                                                  (M_PLUMMER, A_PLUMMER), **kw)
     assert rho_t.shape == rho_a.shape == (10, 10) and xc.shape == zc.shape == (10,)
     rho_t, rho_a = np.asarray(rho_t, dtype=np.float64), np.asarray(rho_a, dtype=np.float64)
-    mask = rho_t > 1e-2 * rho_t.max()
-    d = (np.log10(rho_t + 1e-6 * rho_t.max()) - np.log10(rho_a + 1e-6 * rho_a.max()))[mask]
-    expected = np.mean((d - d.mean()) ** 2)
-    got = float(compute_poisson_penalty(x, y, z, w, plummer_potential,
-                                        (M_PLUMMER, A_PLUMMER), **kw))
+    d = np.log10(rho_t + 1e-6 * rho_t.max()) - np.log10(rho_a + 1e-6 * rho_a.max())
+    floor = 1e-2 * rho_t.max()
+
+    soft = 1.0 / (1.0 + np.exp(-np.log10(np.maximum(rho_t, 1e-300) / floor) / 0.1))
+    soft = np.where(rho_t > 0, soft, 0.0)
+    mean = np.sum(soft * d) / soft.sum()
+    expected = np.sum(soft * (d - mean) ** 2) / soft.sum()
+    got = float(compute_poisson_penalty(x, y, z, w, plummer_potential, (M_PLUMMER, A_PLUMMER), **kw))
     np.testing.assert_allclose(got, expected, rtol=1e-4)
+
+    hard = d[rho_t > floor]
+    got_hard = float(compute_poisson_penalty(x, y, z, w, plummer_potential, (M_PLUMMER, A_PLUMMER),
+                                             mask_softness_dex=0.0, **kw))
+    np.testing.assert_allclose(got_hard, np.mean((hard - hard.mean()) ** 2), rtol=1e-4)
+
+
+def test_penalty_is_continuous_when_a_pixel_crosses_the_floor():
+    """Moving the tracers continuously must change the penalty continuously: the hard mask
+    made it jump by ~1e-3 whenever a pixel's density crossed the floor."""
+    x, y, z, w = _plummer_sphere(n=2000)
+    kw = dict(grid_size=16, h=0.8, match_kernel=False)
+    values = [float(compute_poisson_penalty(s * x, s * y, s * z, w, plummer_potential,
+                                            (M_PLUMMER, A_PLUMMER), **kw))
+              for s in np.linspace(1.0, 1.02, 41)]
+    hard = [float(compute_poisson_penalty(s * x, s * y, s * z, w, plummer_potential,
+                                          (M_PLUMMER, A_PLUMMER), mask_softness_dex=0.0, **kw))
+            for s in np.linspace(1.0, 1.02, 41)]
+    assert np.max(np.abs(np.diff(values))) < 0.5 * np.max(np.abs(np.diff(hard)))
 
 
 def test_penalty_gradients_are_finite_in_tracers_and_potential():

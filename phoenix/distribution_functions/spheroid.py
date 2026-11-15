@@ -51,9 +51,8 @@ def f_double_power_law(Jr: ArrayLike, Jz: ArrayLike, Jphi: ArrayLike, params: Di
     Beta = params["Beta_spheroid"]
     eta = params.get("eta_spheroid", 1.0)
 
-    # Calculate total action proxy (trace of actions)
-    # CRITICAL JAX FIX: Add 1e-7 to prevent Division-by-Zero NaNs in gradients
-    Jtot = Jr + Jz + jnp.abs(Jphi) #+ 1e-7
+    # Total action, the argument of both power laws (Agama's h(J) = g(J) with unit coefficients)
+    Jtot = Jr + Jz + jnp.abs(Jphi)
 
     # Agama mathematical formulation
     factor = N0 / ((2.0 * jnp.pi * J0)**3)

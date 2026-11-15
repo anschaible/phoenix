@@ -88,7 +88,7 @@ def poisson_density_grids(
     grid_size: int = 30,
     extent_x: float = 15.0,
     extent_z: float = 10.0,
-    match_kernel: bool = False,
+    match_kernel: bool = True,
     n_quad: int = 5,
 ):
     """
@@ -171,7 +171,7 @@ def poisson_density_grids(
 # static_argnames is cleaner than static_argnums. JAX needs to know if
 # grid_size changes, because changing grid dimensions requires recompilation.
 @functools.partial(jax.jit, static_argnames=('potential_fn', 'grid_size', 'shape_only',
-                                             'match_kernel', 'n_quad'))
+                                             'match_kernel', 'n_quad', 'mask_softness_dex'))
 def compute_poisson_penalty(
     x: jax.Array,
     y: jax.Array,
@@ -186,8 +186,9 @@ def compute_poisson_penalty(
     extent_z: float = 10.0,
     shape_only: bool = True,
     density_floor_frac: float = 1e-2,
-    match_kernel: bool = False,
+    match_kernel: bool = True,
     n_quad: int = 5,
+    mask_softness_dex: float = 0.1,
 ) -> float:
     """
     Computes a differentiable physics penalty forcing the neural network's mapped
@@ -214,21 +215,28 @@ def compute_poisson_penalty(
         shape_only (bool, optional): If True, compares only the shape of the log-density
             by subtracting the mean offset, ignoring KDE blurring biases. Defaults to True.
         density_floor_frac (float, optional): Only grid pixels whose tracer density
-            exceeds `density_floor_frac * max(tracer density)` enter the penalty.
+            exceeds about `density_floor_frac * max(tracer density)` enter the penalty.
             This matters enormously: most of the grid lies outside the galaxy, where
             the KDE is exactly zero, and comparing `log10(0 + eps)` against a small
             but finite analytic density manufactures multi-dex residuals that
             dominate the mean and have nothing to do with self-consistency.
             Defaults to 1e-2.
-        match_kernel (bool, optional): If True, the analytic density is convolved
-            with the same Gaussian kernel used for the tracer KDE (via Gauss-Hermite
-            quadrature), so the two sides are compared at matched resolution. The KDE
-            bandwidth is typically much larger than a thin disk's scale height, so an
-            unconvolved comparison biases the penalty even for a perfectly
-            self-consistent model. More rigorous but costs `n_quad**3` extra density
-            evaluations per pixel. Defaults to False.
+        match_kernel (bool, optional): If True (default), the analytic density is
+            convolved with the same Gaussian kernel used for the tracer KDE (via
+            Gauss-Hermite quadrature), so the two sides are compared at matched
+            resolution. The KDE bandwidth is typically much larger than a thin disk's
+            scale height, so an unconvolved comparison biases the penalty even for a
+            perfectly self-consistent model. Costs `n_quad**3` density evaluations per
+            pixel; False compares with the unconvolved density.
         n_quad (int, optional): Gauss-Hermite nodes per dimension when
             `match_kernel=True`. Defaults to 5.
+        mask_softness_dex (float, optional): Width of the pixel mask's transition, in
+            dex of tracer density around the floor. A pixel enters with the weight
+            sigmoid(log10(rho / floor) / mask_softness_dex), so the penalty changes
+            smoothly when a pixel's density crosses the floor. With a hard mask (0, the
+            behaviour before) each crossing changed the penalty by a step of ~0.001, the
+            gradient could not see those steps, and fits stopped in front of them.
+            Defaults to 0.1.
 
     Returns:
         float: The scalar penalty (Mean Squared Error in log-space) over the pixels
@@ -242,8 +250,18 @@ def compute_poisson_penalty(
     # Restrict to pixels where the tracer population actually has mass. Outside the
     # galaxy the KDE is identically zero and any floor turns log10 into a large
     # constant, so unmasked pixels would dominate the penalty with pure artifacts.
-    mask = df_rho_grid > density_floor_frac * jnp.max(df_rho_grid)
-    n_pix = jnp.maximum(jnp.sum(mask), 1)
+    floor = density_floor_frac * jnp.max(df_rho_grid)
+    if mask_softness_dex > 0:
+        # Smooth weights; the double `where` keeps log10 away from 0 (and its gradient finite).
+        populated = (df_rho_grid > 0.0) & (floor > 0.0)
+        log_ratio = (jnp.log10(jnp.where(populated, df_rho_grid, 1.0))
+                     - jnp.log10(jnp.where(floor > 0.0, floor, 1.0)))
+        mask = jnp.where(populated, jax.nn.sigmoid(log_ratio / mask_softness_dex), 0.0)
+        # density_floor_frac = 0: every pixel with tracer density, as with the hard mask
+        mask = jnp.where(density_floor_frac > 0.0, mask, (df_rho_grid > 0.0).astype(mask.dtype))
+    else:
+        mask = (df_rho_grid > floor).astype(df_rho_grid.dtype)
+    n_pix = jnp.maximum(jnp.sum(mask), 1e-12)
 
     # Relative (not absolute) floors, so the regularization scales with the data
     # instead of depending on the physical units of the density. They must also stay
@@ -260,9 +278,10 @@ def compute_poisson_penalty(
     if shape_only:
         # Scale-invariant loss: penalize profile SHAPE only. The offset must be the
         # mean over the *masked* pixels, otherwise excluded pixels still bias it.
-        mean_diff = jnp.sum(jnp.where(mask, diff_grid, 0.0)) / n_pix
+        mean_diff = jnp.sum(mask * diff_grid) / n_pix
         diff_grid = diff_grid - mean_diff
 
-    total_penalty = jnp.sum(jnp.where(mask, jnp.square(diff_grid), 0.0)) / n_pix
+    # Zero when no pixel is populated (e.g. every tracer far off the grid).
+    total_penalty = jnp.where(jnp.sum(mask) > 0.0, jnp.sum(mask * jnp.square(diff_grid)) / n_pix, 0.0)
 
     return total_penalty

@@ -21,51 +21,13 @@ from phoenix.optimization.observables import (
     apply_mass_to_light,
 )
 from phoenix.optimization.poisson_penalty import compute_poisson_penalty
-from phoenix.potentials.potentials import nfw_potential, isochrone_potential, miyamoto_nagai_potential
-
-
-# ==============================================================================
-# POTENTIAL HELPER
-# ==============================================================================
-
-def total_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bulge, a_bulge):
-    """Same combined potential used everywhere else, but with parameters passed
-    positionally instead of via a dict closure — this is the signature
-    `compute_poisson_penalty` expects (potential_fn(x, y, z, *params)).
-
-    NFW halo + Miyamoto-Nagai disk + Isochrone bulge: the potential the surrogate
-    was trained in, and the one `observables.sample_and_map_particles` evaluates the
-    DFs in."""
-    return (nfw_potential(x, y, z, M_halo, a_halo) +
-            miyamoto_nagai_potential(x, y, z, M_disk, a_disk, b_disk) +
-            isochrone_potential(x, y, z, M_bulge, a_bulge))
-
-def baryonic_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bulge, a_bulge):
-    """The disk + bulge (baryonic) part of the combined potential only, with the same
-    positional signature as `total_potential_raw` so it is a drop-in for
-    `compute_poisson_penalty`.
-
-    This is the correct potential for the Poisson self-consistency check. The tracer
-    population sampled from the disk and bulge DFs carries a total mass of
-    M_disk + M_bulge, so its density can only ever match the density sourcing the
-    *baryonic* components. Comparing it against the total potential additionally
-    demands that it reproduce the dark halo's density -- and the halo dominates the
-    mass budget (e.g. M_halo = 1e12 against 6e10 in tracers), so that comparison can
-    never be satisfied and biases the penalty even at the true parameters.
-
-    `M_halo` and `a_halo` are accepted but unused, to keep the signature identical.
-    """
-    return (miyamoto_nagai_potential(x, y, z, M_disk, a_disk, b_disk) +
-            isochrone_potential(x, y, z, M_bulge, a_bulge))
-
-
-def pot_params_to_tuple(pot_params: dict) -> tuple:
-    """Converts a potential parameter dictionary into a tuple for jax.vmap."""
-    return (
-        pot_params['M_halo'], pot_params['a_halo'],
-        pot_params['M_disk'], pot_params['a_disk'], pot_params['b_disk'],
-        pot_params['M_bulge'], pot_params['a_bulge']
-    )
+# The potential is defined in phoenix.potentials.combined; total_potential_raw stays importable
+# from here.
+from phoenix.potentials.combined import (  # noqa: F401
+    total_potential_raw,
+    baryonic_potential_raw,
+    pot_params_to_tuple,
+)
 
 
 # ==============================================================================
@@ -110,6 +72,30 @@ DEFAULT_PARAM_BOUNDS = {
         'eta_spheroid': (0.3, 5.0),
     },
 }
+
+
+# Parameters the maps cannot constrain, held fixed by default in `fit` and `fit_vi`:
+# - Sigma0 and N0_spheroid: the tracer weights are normalised to M_disk and M_bulge, so the
+#   DF amplitudes cancel exactly;
+# - R0: it only enters as sigmaR0_R0 * exp(R0 / RsigR), sigmaz0_R0 * exp(R0 / RsigZ) and
+#   Sigma0 * exp(R0 / Rd), so it is exactly degenerate with the dispersion amplitudes;
+# - L0: it only suppresses retrograde disk orbits, which the disk proposal never draws;
+# - Rinit_for_Rc: the starting radius of the R_c(L_z) Newton solve, not a physical parameter.
+DEFAULT_FROZEN_PARAMS = ('R0', 'Sigma0', 'N0_spheroid', 'L0', 'Rinit_for_Rc')
+
+
+def resolve_param_bounds(mapper, param_bounds: dict = None) -> dict:
+    """The bounds a fit uses: `param_bounds` if given, else `DEFAULT_PARAM_BOUNDS` with the
+    potential parameters bounded to the box the surrogate was trained on
+    (`mapper.training_bounds`), outside of which the network extrapolates."""
+    if param_bounds is not None:
+        return param_bounds
+    box = getattr(mapper, "training_bounds", None)
+    if not box:
+        return DEFAULT_PARAM_BOUNDS
+    pot = dict(DEFAULT_PARAM_BOUNDS['pot'])
+    pot.update({k: tuple(v) for k, v in box.items() if k in pot})
+    return {**DEFAULT_PARAM_BOUNDS, 'pot': pot}
 
 
 def log_bounds_tree(params_log: dict, param_bounds: dict = None) -> tuple:
@@ -219,7 +205,7 @@ from jax.flatten_util import ravel_pytree
 # LOSS: DATA FIT + DYNAMICAL SELF-CONSISTENCY (POISSON EQUATION)
 # ==============================================================================
 def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, mask=None,
-                  pixel_weights=None, weight_mass: bool = False):
+                  pixel_weights=None, weight_mass: bool = False, error_maps: dict = None):
     """
     Computes the Mean Squared Error (MSE) between the model and observation maps.
     
@@ -246,6 +232,11 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
             of the 558 observed cells, so at equal weight the optimizer trades them
             away for a marginally better fit off-plane. `None` (default) weights every
             pixel equally, reproducing the previous behaviour.
+        error_maps (dict, optional): Per-pixel 1-sigma uncertainties of the observation,
+            'mass' in dex (of the first map) and 'v_rot', 'sigma' in km/s; any key may be
+            missing. The residuals are then divided by them, so each loss is a mean chi^2,
+            as for a real observation with error maps. Without them (default) the residuals
+            are scaled by the fixed values 1 dex, 200 km/s and 100 km/s.
 
     Returns:
         tuple: (mass_loss, vrot_loss, sigma_loss)
@@ -261,15 +252,22 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
     w_m = w if (weight_mass or pixel_weights is None) else jnp.where(mask, 1.0, 0.0)
     n_m = jnp.maximum(jnp.sum(w_m), 1e-12)
 
+    errors = error_maps or {}
+    # Unobserved pixels may carry any error value (even 0): they never enter the means.
+    scale_m = jnp.where(mask, errors.get('mass', 1.0), 1.0)
+    scale_v = jnp.where(mask, errors.get('v_rot', 200.0), 1.0)
+    scale_s = jnp.where(mask, errors.get('sigma', 100.0), 1.0)
+
     # Log-space mass loss (masked mean: sum over detected pixels / #detected pixels)
-    log_mass_res = jnp.log10(model_maps['mass'] + mass_floor) - jnp.log10(obs_maps['mass'] + mass_floor)
+    log_mass_res = (jnp.log10(model_maps['mass'] + mass_floor)
+                    - jnp.log10(obs_maps['mass'] + mass_floor)) / scale_m
     mass_loss = jnp.sum(w_m * log_mass_res**2) / n_m
 
-    # Normalized linear-space kinematic losses (typical scales: 200 km/s and 100 km/s)
-    vrot_res = (model_maps['v_rot'] - obs_maps['v_rot']) / 200.0
+    # Normalized linear-space kinematic losses (default scales: 200 km/s and 100 km/s)
+    vrot_res = (model_maps['v_rot'] - obs_maps['v_rot']) / scale_v
     vrot_loss = jnp.sum(w * vrot_res**2) / n
 
-    sigma_res = (model_maps['sigma'] - obs_maps['sigma']) / 100.0
+    sigma_res = (model_maps['sigma'] - obs_maps['sigma']) / scale_s
     sigma_loss = jnp.sum(w * sigma_res**2) / n
 
     return mass_loss, vrot_loss, sigma_loss
@@ -334,6 +332,7 @@ def make_loss_fn(
     weight_mass: bool = False,
     extra_mask=None,
     ml_ratios=None,
+    error_maps: dict = None,
 ):
     """
     Builds a JAX-compatible, deterministic loss function closure for optimization.
@@ -391,6 +390,9 @@ def make_loss_fn(
             weighted sums, so it cancels there too. The fit only sees a difference
             when the two components have different Upsilon, which is what re-weights
             disk against bulge.
+        error_maps (dict, optional): Per-pixel uncertainties of `obs_maps` ('mass' in dex,
+            'v_rot' and 'sigma' in km/s); the data terms become mean chi^2 values. See
+            `data_fit_loss`.
 
     Returns:
         Callable: A function `loss_fn(params_log, soft_bin_h=None, proposal_log=None)`
@@ -456,7 +458,7 @@ def make_loss_fn(
 
         mass_loss, vrot_loss, sigma_loss = data_fit_loss(
             model_maps, target_maps, mass_floor=mass_floor, mask=data_mask,
-            pixel_weights=pixel_weights, weight_mass=weight_mass)
+            pixel_weights=pixel_weights, weight_mass=weight_mass, error_maps=error_maps)
         
         # 2. Physical Self-Consistency (Poisson Penalty)
         # Compared against the BARYONIC potential: the tracers carry M_disk + M_bulge,
@@ -532,7 +534,7 @@ def fit(
     inclination_deg: float = 90.0,
     sampler: str = "importance",
     obs_bandwidth: float = None,
-    frozen_params: tuple = (),
+    frozen_params: tuple = DEFAULT_FROZEN_PARAMS,
     reg_weight: float = 0.0,
     reg_center_log: dict = None,
     anneal_hold_frac: float = 0.35,
@@ -543,6 +545,7 @@ def fit(
     ml_ratios=None,
     mass_floor: float = 1e-3,
     proposal_refresh: int = None,
+    error_maps: dict = None,
 ):
     """
     Fits the gravitational potential and distribution function parameters to
@@ -573,7 +576,9 @@ def fit(
         learning_rate (float, optional): Adam optimizer learning rate. Defaults to 0.02.
         n_steps (int, optional): Total optimization iterations. Defaults to 300.
         grad_clip_norm (float, optional): Maximum gradient norm. Defaults to 1.0.
-        param_bounds (dict, optional): Pytree of (min, max) physical bounds.
+        param_bounds (dict, optional): Pytree of (min, max) physical bounds. Default:
+            `DEFAULT_PARAM_BOUNDS` with the potential bounded to the surrogate's training box
+            (`resolve_param_bounds`), outside of which the network extrapolates.
         anneal_bandwidth (tuple, optional): (h_start, h_end) in kpc. Enables 
             coarse-to-fine optimization by log-linearly decaying the KDE bandwidth. 
             Prevents flat gradients when the initial model is far from the data. 
@@ -587,12 +592,13 @@ def fit(
             the true parameters. Note there is no point annealing below
             `obs_bandwidth` — the data carries no information on finer scales.
         frozen_params (tuple, optional): Names of parameters to hold at their
-            initial values (their gradients are zeroed). Use this for parameters
-            the observables cannot constrain: because the tracer weights are
-            renormalized (`w / sum(w) * M_disk`), the DF amplitudes `Sigma0` and
-            `N0_spheroid` cancel exactly and have zero gradient, as do `L0` and
-            `Rinit_for_Rc` for these maps. Fitting them only lets them drift to
-            their bounds and inflates any parameter-recovery metric.
+            initial values (their gradients are zeroed). Default `DEFAULT_FROZEN_PARAMS`,
+            the parameters the observables cannot constrain: because the tracer weights
+            are renormalized (`w / sum(w) * M_disk`), the DF amplitudes `Sigma0` and
+            `N0_spheroid` cancel exactly; `R0` is exactly degenerate with the dispersion
+            amplitudes; `L0` and `Rinit_for_Rc` have zero gradient for these maps.
+            Fitting them only lets them drift to their bounds and inflates any
+            parameter-recovery metric. Pass () to fit every parameter.
         reg_weight (float, optional): Weight of a Tikhonov (ridge) prior in log-space,
             `reg_weight * mean((log p - log p_ref)**2)`, pulling the parameters toward
             `reg_center_log`. This is a MAP prior and is mainly useful on real data:
@@ -646,6 +652,9 @@ def fit(
             the Poisson floor and recovered the potential to ~1%. Rebuilding every few
             hundred steps keeps the proposals matched to the DF on long fits from far
             starts.
+        error_maps (dict, optional): Per-pixel uncertainties of `obs_maps` ('mass' in dex,
+            'v_rot' and 'sigma' in km/s), forwarded to `make_loss_fn`: the data terms
+            become mean chi^2 values.
 
     Returns:
         dict: The final optimized parameters and full training history:
@@ -671,7 +680,7 @@ def fit(
         sampler=sampler, obs_bandwidth=obs_bandwidth,
         reg_weight=reg_weight, reg_center_log=reg_center_log,
         pixel_weights=pixel_weights, weight_mass=weight_mass, extra_mask=extra_mask,
-        ml_ratios=ml_ratios, mass_floor=mass_floor,
+        ml_ratios=ml_ratios, mass_floor=mass_floor, error_maps=error_maps,
     )
 
     # 2. Setup KDE Bandwidth Annealing Schedule
@@ -707,7 +716,7 @@ def fit(
 
     # 3. Setup Log-Space Optimization State
     params_log = params_to_log(init_pot_params, init_disk_df_params, init_bulge_df_params)
-    log_lo, log_hi = log_bounds_tree(params_log, param_bounds)
+    log_lo, log_hi = log_bounds_tree(params_log, resolve_param_bounds(mapper, param_bounds))
     
     optimizer = optax.chain(
         optax.clip_by_global_norm(grad_clip_norm),
@@ -889,7 +898,8 @@ def make_self_consistent_truth(
         learning_rate (float, optional): Adam learning rate. Defaults to 0.02.
         n_steps (int, optional): Number of iterations. Defaults to 200.
         grad_clip_norm (float, optional): Gradient clipping norm. Defaults to 1.0.
-        param_bounds (dict, optional): Physical bounds pytree.
+        param_bounds (dict, optional): Physical bounds pytree; default as in `fit`
+            (the potential bounded to the surrogate's training box).
         poisson_kwargs (dict, optional): Passed to `compute_poisson_penalty`.
         spheroid_corotation (float, optional): Bulge rotation fraction.
         sampler (str, optional): 'importance' (default) or 'soft'; see
@@ -917,7 +927,7 @@ def make_self_consistent_truth(
     poisson_kwargs = poisson_kwargs or {}
 
     params_log = params_to_log(pot_params, disk_df_params, bulge_df_params)
-    log_lo, log_hi = log_bounds_tree(params_log, param_bounds)
+    log_lo, log_hi = log_bounds_tree(params_log, resolve_param_bounds(mapper, param_bounds))
 
     def penalty_fn(params_log, proposal_log):
         pp, dd, bb = log_to_params(params_log)
@@ -1098,7 +1108,7 @@ def fit_vi(
     poisson_kwargs: dict = None,
     prior_log_std: float = 2.0,
     prior_center_log: dict = None,
-    frozen_params: tuple = (),
+    frozen_params: tuple = DEFAULT_FROZEN_PARAMS,
     full_rank: bool = True,
     precondition: bool = True,
     mc_remat: bool = True,
@@ -1184,10 +1194,11 @@ def fit_vi(
 
     Args:
         frozen_params (tuple, optional): Parameters excluded from inference and held
-            at their initial value. Pass the same set `fit` froze: parameters with
-            (numerically) zero gradient carry no information, so their "posterior" is
-            exactly the prior, and including them only adds meaningless panels to a
-            corner plot and ill-conditioned dimensions to the covariance.
+            at their initial value; default `DEFAULT_FROZEN_PARAMS`, as in `fit`. Pass the
+            same set `fit` froze: parameters with (numerically) zero gradient carry no
+            information, so their "posterior" is exactly the prior, and including them
+            only adds meaningless panels to a corner plot and ill-conditioned dimensions
+            to the covariance.
         poisson_tol (float, optional): Tolerance of the Poisson self-consistency
             prior. A reasonable choice is the penalty attained by the ground truth.
         lr_decay (float, optional): Final learning rate as a fraction of

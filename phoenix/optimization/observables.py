@@ -1,11 +1,12 @@
 import jax
 import jax.numpy as jnp
+from jax.scipy.stats import norm
 
 from phoenix.distribution_functions.sampling import sample_df_potential, sample_df_importance
 from phoenix.distribution_functions.disk import f_disc_from_params, qdf_proposal
 from phoenix.distribution_functions.spheroid import f_double_power_law, double_power_law_proposal
-from phoenix.potentials.potentials import nfw_potential, isochrone_potential, miyamoto_nagai_potential
-
+from phoenix.potentials.combined import galaxy_potential, network_potential_vector  # noqa: F401
+from phoenix.surrogate.mapper import installed_metadata
 
 
 # HELPER FUNCTIONS
@@ -13,29 +14,13 @@ def spheroid_df_wrapper(Jr, Jz, Jphi, Phi_xyz, theta, params):
     return f_double_power_law(Jr, Jz, Jphi, params)
 
 
-def galaxy_potential(pot_params: dict):
-    """
-    The galaxy's potential Phi(x, y, z) for a dict of potential parameters.
-
-    NFW halo + Miyamoto-Nagai disk + Isochrone bulge: the potential the surrogate was
-    trained in (torus_mapping_agama/create_data_different_potentials_h5.py), so the DFs
-    are evaluated in the potential whose orbits the network returns.
-    """
-    def total_potential(x, y, z):
-        return (nfw_potential(x, y, z, pot_params['M_halo'], pot_params['a_halo']) +
-                miyamoto_nagai_potential(x, y, z, pot_params['M_disk'], pot_params['a_disk'],
-                                         pot_params['b_disk']) +
-                isochrone_potential(x, y, z, pot_params['M_bulge'], pot_params['a_bulge']))
-    return total_potential
+# Action range (J_R, J_z, |J_phi|, kpc km/s) of the surrogate `PhoenixMapper()` loads. Outside
+# it the network extrapolates. `sample_and_map_particles` uses the range of the mapper it is
+# given (`mapper.j_max`); this is the default for calls without a mapper.
+NETWORK_J_MAX = tuple(float(v) for v in installed_metadata()["j_max"])
 
 
-# Action range the Phoenix surrogate was trained on: J_R, J_z and |J_phi| in kpc km/s
-# (see phoenix/torus_mapping_agama/create_data_different_potentials_h5.py). Outside it
-# the network extrapolates.
-NETWORK_J_MAX = (1500.0, 1500.0, 5000.0)
-
-
-def truncate_to_network_range(candidates, weights):
+def truncate_to_network_range(candidates, weights, j_max=None):
     """
     Sets the weight of candidate actions outside the surrogate's training range to zero.
 
@@ -45,11 +30,13 @@ def truncate_to_network_range(candidates, weights):
     Args:
         candidates (Array): Actions (J_R, J_z, J_phi), shape (N, 3).
         weights (Array): Their weights, shape (N,).
+        j_max (tuple, optional): (J_R, J_z, |J_phi|) limits; default `NETWORK_J_MAX`.
 
     Returns:
-        Array: The weights, with 0 wherever any |J| exceeds `NETWORK_J_MAX`.
+        Array: The weights, with 0 wherever any |J| exceeds `j_max`.
     """
-    inside = jnp.all(jnp.abs(candidates) <= jnp.asarray(NETWORK_J_MAX), axis=1)
+    j_max = NETWORK_J_MAX if j_max is None else j_max
+    inside = jnp.all(jnp.abs(candidates) <= jnp.asarray(j_max), axis=1)
     return jnp.where(inside, weights, 0.0)
 
 
@@ -69,9 +56,9 @@ def sample_and_map_particles(
     Samples the disk and bulge distribution functions (DFs) in the given gravitational
     potential and maps the resulting actions to 3D phase space via the Phoenix surrogate.
 
-    This function performs differentiable rejection sampling of the actions, queries the 
-    neural network to obtain phase-space coordinates, and applies a dynamic net-rotation 
-    correction to the bulge population.
+    The actions are importance-sampled (a weight f/q per candidate), the bulge orbits get
+    their sense of rotation, and the neural network maps actions and random angles to
+    phase-space coordinates. Everything is differentiable in the parameters.
 
     Args:
         mapper: The Phoenix neural network surrogate used to map actions to phase space.
@@ -82,9 +69,11 @@ def sample_and_map_particles(
         N_disk (int, optional): Number of disk candidates to sample. Defaults to 100,000.
         N_bulge (int, optional): Number of bulge candidates to sample. Defaults to 100,000.
         prng_seed (int, optional): Seed for the JAX pseudo-random number generator. Defaults to 42.
-        spheroid_corotation (float, optional): Fraction of bulge/spheroid orbits assigned 
-            as PROGRADE (co-rotating with the disk). Because the spheroid DF is even in J_phi, 
-            a sign must be manually assigned to its azimuthal motion. 
+        spheroid_corotation (float, optional): Fraction of bulge/spheroid orbits that are
+            PROGRADE (co-rotating with the disk). The double power law depends on |J_phi|
+            only, so the bulge candidates are drawn with J_phi >= 0 and each gets the sign
+            +1 with this probability, -1 otherwise, before it is mapped; the surrogate maps
+            a retrograde orbit as the mirror image of the prograde one.
             - 0.5 (default) => Equal prograde/retrograde => Non-rotating, pressure-supported.
             - 1.0 => Fully co-rotating central component.
         sampler (str, optional): How action-space candidates are turned into weights.
@@ -98,8 +87,8 @@ def sample_and_map_particles(
               default changed; see the warning below.
 
             With either sampler, candidates outside the surrogate's training range
-            (`NETWORK_J_MAX`) get weight 0 before the weights are normalised to the
-            component masses.
+            (`mapper.j_max`, or `NETWORK_J_MAX` for a mapper without one) get weight 0
+            before the weights are normalised to the component masses.
 
             WARNING: 'soft' does not faithfully represent the DF for these models.
             Its temperature tau = 0.05 is far larger than the typical f/f_max over
@@ -125,17 +114,12 @@ def sample_and_map_particles(
     Returns:
         tuple: A fully differentiable tracer population containing (x, y, z, vx, vy, vz, weights).
             - x, y, z (Array): 3D spatial coordinates (kpc).
-            - vx, vy (Array): In-plane velocities (km/s). For the bulge the azimuthal
-              component, measured about the bulge's centroid (the unweighted mean
-              position of the bulge particles that carry weight), carries the
-              prograde/retrograde sign; disk velocities are returned as mapped.
-            - vz (Array): Vertical velocities (km/s).
+            - vx, vy, vz (Array): Velocities (km/s), as mapped.
             - all_weights (Array): Particle weights, properly scaled by M_disk and M_bulge.
     """
     # 1. Unpack Potential Parameters
-    M_halo, a_halo = pot_params['M_halo'], pot_params['a_halo']
-    M_disk, a_disk, b_disk = pot_params['M_disk'], pot_params['a_disk'], pot_params['b_disk']
-    M_bulge, a_bulge = pot_params['M_bulge'], pot_params['a_bulge']
+    M_disk, M_bulge = pot_params['M_disk'], pot_params['M_bulge']
+    j_max = getattr(mapper, "j_max", NETWORK_J_MAX)
 
     # 2. Define the Local Potential
     total_potential = galaxy_potential(pot_params)
@@ -198,62 +182,29 @@ def sample_and_map_particles(
     # 4. Combine and Format Weights
     # The surrogate is only valid on its training range, so the DFs are truncated to it.
     # (A no-op for the soft sampler, whose action boxes lie inside the range.)
-    w_disk = truncate_to_network_range(cand_disk, w_disk)
-    w_bulge = truncate_to_network_range(cand_bulge, w_bulge)
+    w_disk = truncate_to_network_range(cand_disk, w_disk, j_max)
+    w_bulge = truncate_to_network_range(cand_bulge, w_bulge, j_max)
     w_disk_scaled = w_disk / jnp.sum(w_disk) * M_disk
     w_bulge_scaled = w_bulge / jnp.sum(w_bulge) * M_bulge
     all_weights = jnp.concatenate([w_disk_scaled, w_bulge_scaled])
 
-    all_candidates = jnp.vstack([cand_disk, cand_bulge])
-    all_angles = jnp.vstack([angles_disk, angles_bulge])
-
-    # Scale potential params for the network
-    nn_potentials = jnp.array([M_halo/1e11, a_halo, M_disk/1e11, a_disk, b_disk, M_bulge/1e11, a_bulge])
-    potentials_batch = jnp.tile(nn_potentials, (N_disk + N_bulge, 1))
-
-    # 5. Network Mapping
-    phase_space = mapper.map_to_phase_space(all_candidates, all_angles, potentials_batch)
-    x_raw, y_raw, z_raw = phase_space[:, 0], phase_space[:, 1], phase_space[:, 2]
-    vx_raw, vy_raw, vz_raw = phase_space[:, 3], phase_space[:, 4], phase_space[:, 5]
-
-    # 6. Bulge retro-flip (Using JAX random)
-    # Assign each bulge orbit prograde (+1) with probability `spheroid_corotation`,
-    # retrograde (-1) otherwise.
+    # 5. Sense of rotation of the bulge orbits
+    # Prograde (+1) with probability `spheroid_corotation`, retrograde (-1) otherwise. The
+    # double power law is even in J_phi, so the weights are unchanged; the surrogate maps
+    # J_phi < 0 to the mirror image of the prograde orbit.
     key, subkey = jax.random.split(key)
     u = jax.random.uniform(subkey, shape=(N_bulge,))
-    bulge_flip_mask = jnp.where(u < spheroid_corotation, 1.0, -1.0)
+    sense = jnp.where(u < spheroid_corotation, 1.0, -1.0)
+    cand_bulge = cand_bulge.at[:, 2].multiply(sense)
 
-    # The azimuthal direction is taken about the bulge's own centroid, not the origin:
-    # the surrogate places the galaxy ~1 kpc off the origin, and flipping about the
-    # wrong axis mixes v_R into v_phi and gives the bulge a spurious bulk motion
-    # (~25 km/s at spheroid_corotation = 0).
-    # The centroid is the UNWEIGHTED mean position of the bulge particles that carry
-    # weight (candidates outside the network's range are left out: their positions are
-    # extrapolations). It follows a rigid shift of the galaxy exactly (the surrogate's
-    # offset moves with the potential), so such a shift does not leak into the
-    # velocities. Unweighted, the axis does not depend on the importance weights, so
-    # the DF parameters cannot move it through weight noise, and the gradient is the
-    # exact derivative of the forward map (a stop_gradient on weights would not be).
-    # It is also the less noisy estimate: the bulge's ESS is only a few % of N.
-    xb, yb = x_raw[N_disk:], y_raw[N_disk:]
-    carries_weight = w_bulge_scaled > 0.0
-    n_carrying = jnp.maximum(jnp.sum(carries_weight), 1)
-    dxb = xb - jnp.sum(jnp.where(carries_weight, xb, 0.0)) / n_carrying
-    dyb = yb - jnp.sum(jnp.where(carries_weight, yb, 0.0)) / n_carrying
-    # Exact unit vectors at every radius; the double `where` keeps the gradient of
-    # the square root finite for a particle exactly on the axis (where e_phi = 0).
-    R2 = dxb**2 + dyb**2
-    R = jnp.sqrt(jnp.where(R2 > 0.0, R2, 1.0))
-    e_phi_x, e_phi_y = -dyb / R, dxb / R
-    v_phi = vx_raw[N_disk:] * e_phi_x + vy_raw[N_disk:] * e_phi_y
+    all_candidates = jnp.vstack([cand_disk, cand_bulge])
+    all_angles = jnp.vstack([angles_disk, angles_bulge])
+    potentials_batch = jnp.tile(network_potential_vector(pot_params), (N_disk + N_bulge, 1))
 
-    # 7. Reverse only the azimuthal component: v -> v + (s - 1) v_phi e_phi.
-    # Disk particles and the bulge's v_R and v_z are left exactly as mapped.
-    dv_phi = (bulge_flip_mask - 1.0) * v_phi
-    vx_new = vx_raw.at[N_disk:].add(dv_phi * e_phi_x)
-    vy_new = vy_raw.at[N_disk:].add(dv_phi * e_phi_y)
-
-    return x_raw, y_raw, z_raw, vx_new, vy_new, vz_raw, all_weights
+    # 6. Network Mapping
+    phase_space = mapper.map_to_phase_space(all_candidates, all_angles, potentials_batch)
+    return (phase_space[:, 0], phase_space[:, 1], phase_space[:, 2],
+            phase_space[:, 3], phase_space[:, 4], phase_space[:, 5], all_weights)
 
 
 
@@ -384,6 +335,33 @@ def _moments_to_maps(mass_map, momentum_map, v2_momentum_map):
     return v_rot_map, sigma_map
 
 
+def _grid(grid_size, extent_x, extent_z, soft_bin_h):
+    """Pixel edges of the map grid and the bandwidth (default: a quarter of the larger pixel side)."""
+    dx = 2.0 * extent_x / grid_size
+    dz = 2.0 * extent_z / grid_size
+    if soft_bin_h is None:
+        soft_bin_h = jnp.maximum(dx, dz) * 0.25
+    return (jnp.linspace(-extent_x, extent_x, grid_size + 1),
+            jnp.linspace(-extent_z, extent_z, grid_size + 1), soft_bin_h)
+
+
+def _pixel_fractions(coord, edges, h):
+    """(n_pixels, N) fraction of a Gaussian of width h around each particle in each pixel."""
+    cdf = norm.cdf((edges[:, None] - coord[None, :]) / h)
+    return cdf[1:] - cdf[:-1]
+
+
+def _binned_moments(x, z, v, w, x_edges, z_edges, h):
+    """The weighted moment sums sum_i w_i K_i (1, v_i, v_i^2) per pixel, (grid_z, grid_x) each.
+
+    K_i is particle i's Gaussian integrated over the pixel, a product of one factor per axis.
+    """
+    Kx = _pixel_fractions(x, x_edges, h)
+    Kz = _pixel_fractions(z, z_edges, h)
+    wKz = Kz * w[None, :]
+    return (wKz @ Kx.T, (wKz * v[None, :]) @ Kx.T, (wKz * (v**2)[None, :]) @ Kx.T)
+
+
 def bin_maps(
     x, z, vy, all_weights,
     grid_size: int = 30,
@@ -392,12 +370,17 @@ def bin_maps(
     soft_bin_h: float = None,
 ):
     """
-    Bins a tracer population into differentiable, edge-on observable maps using 
-    Gaussian Soft-Binning (Kernel Density Estimation).
+    Bins a tracer population into differentiable, edge-on observable maps using
+    Gaussian soft-binning.
 
-    Instead of dropping particles into hard discrete bins (which breaks gradients), 
-    each particle is smeared into a 2D Gaussian blob. The grid evaluates the sum 
-    of all blobs at each pixel center.
+    Instead of dropping particles into hard discrete bins (which breaks gradients),
+    each particle is smeared into a 2D Gaussian of width `soft_bin_h`, and each pixel
+    receives the part of that Gaussian that falls inside it (a difference of normal
+    CDFs per axis). A particle therefore adds exactly its weight to the grid wherever it
+    sits, also when `soft_bin_h` is smaller than a pixel. (Sampling the Gaussian at the
+    pixel centres instead, as before, counted a particle 0.38-1.8 times depending on its
+    position within a pixel at the default bandwidth.) The kernel is separable, so the
+    cost is O((grid_x + grid_z) N) per moment.
 
     Args:
         x: Array of particle x-coordinates (shape: [N]).
@@ -423,53 +406,13 @@ def bin_maps(
             - 'x_edges', 'z_edges': grid edges for plotting.
     """
     
-    # 1. Grid Definition
-    dx = 2.0 * extent_x / grid_size
-    dz = 2.0 * extent_z / grid_size
-
-    # Set default smoothing scale (bandwidth)
-    if soft_bin_h is None:
-        soft_bin_h = jnp.maximum(dx, dz) * 0.25
-
-    # 1D arrays of pixel centers
-    X_centers = jnp.linspace(-extent_x + dx/2, extent_x - dx/2, grid_size)
-    Z_centers = jnp.linspace(-extent_z + dz/2, extent_z - dz/2, grid_size)
-
-    # 2. Distance Matrix Calculation via Broadcasting
-    # We reshape the arrays to create a 3D matrix of shape: (grid_z, grid_x, N_particles)
-    # This calculates the distance from EVERY grid pixel to EVERY particle simultaneously.
-    
-    # Shape: (grid_z, 1, 1) - (1, 1, N_particles) -> (grid_z, 1, N_particles)
-    dz_arr = Z_centers[:, None, None] - z[None, None, :]
-    
-    # Shape: (1, grid_x, 1) - (1, 1, N_particles) -> (1, grid_x, N_particles)
-    dx_arr = X_centers[None, :, None] - x[None, None, :]
-
-    # Sum of squared distances. Shape becomes: (grid_z, grid_x, N_particles)
-    dist_sq = dx_arr**2 + dz_arr**2
-
-    # 3. Gaussian Kernel Application
-    # Calculate the normalized 2D Gaussian density. We multiply by pixel area (dx * dz)
-    # so that integrating over the grid recovers the exact original particle mass.
-    normalization = (dx * dz) / (2.0 * jnp.pi * soft_bin_h**2)
-    kernel = normalization * jnp.exp(-0.5 * dist_sq / soft_bin_h**2)
-
-    # Scale the kernel by the mass/weight of each particle
-    w_kernel = all_weights[None, None, :] * kernel
-
-    # 4. Map Construction
-    # Sum across the particle axis (-1) to collapse down to a 2D map: (grid_z, grid_x)
-    mass_map = jnp.sum(w_kernel, axis=-1)
-    momentum_map = jnp.sum(w_kernel * vy[None, None, :], axis=-1)
-    v2_momentum_map = jnp.sum(w_kernel * (vy**2)[None, None, :], axis=-1)
+    x_edges, z_edges, soft_bin_h = _grid(grid_size, extent_x, extent_z, soft_bin_h)
+    mass_map, momentum_map, v2_momentum_map = _binned_moments(
+        x, z, vy, all_weights, x_edges, z_edges, soft_bin_h)
 
     # Mean velocity and dispersion; negligible-weight pixels are zeroed to prevent
     # numerical instability.
     v_rot_map, sigma_map = _moments_to_maps(mass_map, momentum_map, v2_momentum_map)
-
-    # 5. Output Packaging
-    x_edges = jnp.linspace(-extent_x, extent_x, grid_size + 1)
-    z_edges = jnp.linspace(-extent_z, extent_z, grid_size + 1)
 
     return {
         'mass': mass_map,
@@ -502,12 +445,11 @@ def render_maps_batched(
     """
     Renders edge-on maps with a large tracer count, binning in chunks to bound memory.
 
-    `bin_maps` builds a dense (grid_z, grid_x, N_particles) kernel array, so a
-    high-tracer render (hundreds of thousands of particles, needed to get maps as
-    smooth as Voronoi-binned observations) would allocate tens of gigabytes. Here the
-    particles are sampled once and then binned in batches of `chunk`, accumulating the
-    raw moment sums, which is mathematically identical because every map is a plain
-    weighted sum over particles:
+    `bin_maps` holds a (grid, N_particles) kernel array per axis, so a high-tracer render
+    (hundreds of thousands of particles, needed to get maps as smooth as Voronoi-binned
+    observations) is memory-bound. Here the particles are sampled once and then binned in
+    batches of `chunk`, accumulating the raw moment sums, which is mathematically
+    identical because every map is a plain weighted sum over particles:
 
         mass      = sum_i w_i K_i
         momentum  = sum_i w_i K_i v_i
@@ -551,26 +493,8 @@ def render_maps_batched(
     all_weights = apply_mass_to_light(all_weights, N_disk, ml_ratios)
     x, z, vy = project_to_sky(x, y, z, vx, vy, vz, inclination_deg)
 
-    dx = 2.0 * extent_x / grid_size
-    dz = 2.0 * extent_z / grid_size
-    if soft_bin_h is None:
-        soft_bin_h = jnp.maximum(dx, dz) * 0.25
-
-    X_centers = jnp.linspace(-extent_x + dx/2, extent_x - dx/2, grid_size)
-    Z_centers = jnp.linspace(-extent_z + dz/2, extent_z - dz/2, grid_size)
-    normalization = (dx * dz) / (2.0 * jnp.pi * soft_bin_h**2)
-
-    @jax.jit
-    def _chunk_sums(xc, zc, vc, wc):
-        dz_arr = Z_centers[:, None, None] - zc[None, None, :]
-        dx_arr = X_centers[None, :, None] - xc[None, None, :]
-        kernel = normalization * jnp.exp(
-            -0.5 * (dx_arr**2 + dz_arr**2) / soft_bin_h**2
-        )
-        w_kernel = wc[None, None, :] * kernel
-        return (jnp.sum(w_kernel, axis=-1),
-                jnp.sum(w_kernel * vc[None, None, :], axis=-1),
-                jnp.sum(w_kernel * (vc**2)[None, None, :], axis=-1))
+    x_edges, z_edges, soft_bin_h = _grid(grid_size, extent_x, extent_z, soft_bin_h)
+    chunk_sums = jax.jit(_binned_moments)
 
     n_total = x.shape[0]
     mass_map = jnp.zeros((grid_size, grid_size))
@@ -578,8 +502,8 @@ def render_maps_batched(
     v2_momentum_map = jnp.zeros((grid_size, grid_size))
     for start in range(0, n_total, chunk):
         stop = min(start + chunk, n_total)
-        m, p, q = _chunk_sums(x[start:stop], z[start:stop],
-                              vy[start:stop], all_weights[start:stop])
+        m, p, q = chunk_sums(x[start:stop], z[start:stop], vy[start:stop],
+                             all_weights[start:stop], x_edges, z_edges, soft_bin_h)
         mass_map = mass_map + m
         momentum_map = momentum_map + p
         v2_momentum_map = v2_momentum_map + q
@@ -591,8 +515,8 @@ def render_maps_batched(
         'mass': mass_map,
         'v_rot': v_rot_map,
         'sigma': sigma_map,
-        'x_edges': jnp.linspace(-extent_x, extent_x, grid_size + 1),
-        'z_edges': jnp.linspace(-extent_z, extent_z, grid_size + 1),
+        'x_edges': x_edges,
+        'z_edges': z_edges,
     }
 
 
