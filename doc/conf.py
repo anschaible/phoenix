@@ -43,3 +43,9 @@ html_theme = 'sphinx_rtd_theme'
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path = []
+
+# The notebooks fit models for many minutes and need a trained surrogate: show them with the
+# outputs they were saved with instead of running them during the build.
+nbsphinx_execute = "never"
+# Document the modules without importing the heavy optional dependencies (Agama, autocvd).
+autodoc_mock_imports = ["agama", "autocvd"]

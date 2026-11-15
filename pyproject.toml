@@ -12,13 +12,13 @@ build-backend = "setuptools.build_meta"
 # single source of truth for phoenix's version
 [project]
 name = "phoenix"
-description = "Add short description here"
+description = "Dynamical models of disk galaxies from action-based distribution functions and a neural-network torus map, fitted to kinematic maps with JAX"
 readme = "README.md"
 maintainers = [
-    { name = "Anna Lena Schaible", email = "your@email.com" },
+    { name = "Anna Lena Schaible", email = "annalena.schaible@iwr.uni-heidelberg.de" },
 ]
 version = "0.0.1"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -27,19 +27,29 @@ classifiers = [
 ]
 dependencies = [
     "jax",
-    "beartype",
-    "jaxtyping",
-    "matplotlib",
-    "numpy",
-    "h5py",
     "flax",
+    "optax",
+    "numpy",
+    "jaxtyping",
 ]
 
 [project.optional-dependencies]
 tests = [
     "pytest",
     "pytest-cov",
-    "nbval",
+]
+# making the surrogate's training data (Agama), training it (autocvd picks a free GPU) and
+# validating it against Agama
+surrogate = [
+    "agama",
+    "h5py",
+    "scipy",
+    "autocvd",
+]
+notebooks = [
+    "matplotlib",
+    "h5py",
+    "ipykernel",
 ]
 docs = [
     "ipykernel",
@@ -59,11 +69,10 @@ packages = { find = {} }
 include-package-data = true
 
 [tool.setuptools.package-data]
-"phoenix.torus_mapping_neural_network" = ["*.npz", "*.msgpack"]
+"phoenix.surrogate" = ["weights/*.msgpack", "weights/*.json", "weights/legacy/*"]
 
 # The following is the configuration for the pytest test suite
 [tool.pytest.ini_options]
 testpaths = [
     "tests",
-    "notebooks",
 ]
