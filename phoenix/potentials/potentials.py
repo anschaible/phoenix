@@ -67,10 +67,22 @@ def nfw_potential(x, y, z, M, a):
     -------
     Phi : float or array
         Gravitational potential at (x, y, z)
+
+    Notes
+    -----
+    M is the NFW mass parameter 4 pi rho_s a^3 (Agama's convention), not a virial mass.
+    The potential is evaluated as -G M / a * ln(1 + s) / s with s = r / a, and for s < 1e-2
+    with the Taylor series of ln(1 + s) / s. The closed form loses its precision there in
+    float32, and its derivative (the force, which autodiff takes from it) is a difference of
+    two nearly equal terms: at r = 1 pc it came out ~6 times too large.
     """
-    r = jnp.sqrt(x**2 + y**2 + z**2)
-    r = jnp.maximum(r, 1e-6)  # avoid division by zero
-    return -G * M / r * jnp.log(1 + r / a)
+    r = jnp.sqrt(x**2 + y**2 + z**2 + 1e-30)   # finite gradient at the origin
+    s = r / a
+    small = s < 1e-2
+    s_big = jnp.where(small, 1e-2, s)          # keeps the unused branch finite
+    closed = jnp.log1p(s_big) / s_big
+    series = 1.0 - s / 2.0 + s**2 / 3.0 - s**3 / 4.0 + s**4 / 5.0
+    return -G * M / a * jnp.where(small, series, closed)
 
 @jax.jit
 def miyamoto_nagai_potential(x, y, z, M, a, b):

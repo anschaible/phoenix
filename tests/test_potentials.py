@@ -1,4 +1,5 @@
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 from phoenix.potentials.potentials import plummer_potential
@@ -81,11 +82,29 @@ def test_nfw_potential_center():
 	M = 1e11
 	a = 4.0
 	phi = float(nfw_potential(0.0, 0.0, 0.0, M, a))
-	# The implementation clamps r to at least 1e-6, so compute expected
-	# using the same small-radius regularization to avoid a false failure.
-	r_eps = 1e-6
-	expected = float(-G * M / r_eps * jnp.log(1 + r_eps / a))
-	assert np.isclose(phi, expected)
+	assert np.isclose(phi, -G * M / a)
+
+
+def test_nfw_force_is_accurate_at_small_radii():
+	"""The radial force from autodiff matches the analytic NFW force down to r = 1e-4 a.
+
+	The analytic force is G M [ln(1+s) - s/(1+s)] / r^2 with s = r/a, evaluated in float64,
+	via its Taylor series G M / a^2 (1/2 - 2s/3 + 3s^2/4) at small s.
+	"""
+	M, a = 1e12, 20.0
+	for r in [2e-3, 1e-2, 0.1, 1.0, 10.0]:
+		force = float(jax.grad(lambda R: nfw_potential(R, 0.0, 0.0, M, a))(r))
+		s = r / a
+		if s < 1e-2:
+			expected = G * M / a**2 * (0.5 - 2 * s / 3 + 3 * s**2 / 4)
+		else:
+			expected = G * M * (np.log1p(s) - s / (1 + s)) / r**2
+		assert np.isclose(force, expected, rtol=1e-4), (r, force, expected)
+
+
+def test_nfw_gradient_is_finite_at_the_origin():
+	g = jax.grad(lambda x: nfw_potential(x, 0.0, 0.0, 1e12, 20.0))(0.0)
+	assert np.isfinite(float(g))
 
 
 def test_nfw_potential_known_radius():
@@ -107,10 +126,11 @@ def test_nfw_vectorized():
 	M = 1e9
 	a = 0.7
 	phi = nfw_potential(xs, ys, zs, M, a)
-	r = jnp.sqrt(xs ** 2 + ys ** 2 + zs ** 2)
-	r = jnp.maximum(r, 1e-6)
-	expected = -G * M / r * jnp.log(1 + r / a)
-	np.testing.assert_allclose(np.asarray(phi), np.asarray(expected))
+	r = np.sqrt(np.asarray(xs) ** 2 + np.asarray(ys) ** 2 + np.asarray(zs) ** 2)
+	s = r / a
+	ratio = np.where(s > 0, np.log1p(s) / np.where(s > 0, s, 1.0), 1.0)   # ln(1+s)/s -> 1 at r = 0
+	expected = -G * M / a * ratio
+	np.testing.assert_allclose(np.asarray(phi), expected, rtol=1e-6)
 
 
 from phoenix.potentials.potentials import miyamoto_nagai_potential
