@@ -211,3 +211,18 @@ def test_installed_surrogate_matches_agama():
         assert rep[comp]["round_trip_rel"]["JR"]["median"] < 0.05
         assert rep[comp]["round_trip_rel"]["Jz"]["median"] < 0.05
         assert rep[comp]["abs_log10_det"]["median"] < 0.03
+
+
+def test_mapper_warns_outside_the_training_box():
+    """A potential outside `training_bounds` (here no bulge) is extrapolation: warn, for
+    concrete inputs; inside jit or a gradient there is nothing to check."""
+    mapper = PhoenixMapper(LEGACY_WEIGHTS)
+    J, th = jnp.ones((3, 3)) * 100.0, jnp.ones((3, 3))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mapper.map_to_phase_space(J, th, jnp.tile(POT, (3, 1)))        # inside: silent
+    with pytest.warns(UserWarning, match="M_bulge"):
+        mapper.map_to_phase_space(J, th, jnp.tile(POT.at[5].set(0.0), (3, 1)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        jax.grad(lambda p: jnp.sum(mapper.map_to_phase_space(J, th, jnp.tile(p, (3, 1)))))(POT)

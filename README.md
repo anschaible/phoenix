@@ -63,9 +63,13 @@ parameters to phase space. The symmetries of the problem are built into the arch
 axisymmetry, L_z = J_phi, retrograde orbits as mirror images, the midplane reflection and time
 reversal hold for any weights, and the network learns corrections to the epicyclic
 approximation in units of the epicycle amplitudes. `PhoenixMapper()` loads
-`phoenix/surrogate/weights/phoenix_surrogate.{msgpack,json}`; until a network has been trained
-there it falls back to the first network (`weights/legacy/`, with a warning), which is
-~0.5 kpc / ~15 km/s off Agama.
+`phoenix/surrogate/weights/phoenix_surrogate.{msgpack,json}`: a 256 x 6-block network trained
+on 15 M points from 8192 potentials. Against Agama at the toy galaxy's potential it is
+0.002 kpc / 0.14 km/s off for disk orbits and 0.003 kpc / 0.5 km/s for bulge orbits (median),
+the actions Agama recovers from its points are within 0.2-0.5%, and its fits to a mock sampled
+by Agama agree with fits to its own mock within the noise. The first network
+(`weights/legacy/`, ~0.5 kpc / ~15 km/s off) is kept for comparison; `PhoenixMapper` falls back
+to it, with a warning, only if no trained network is installed.
 
 Training a network:
 
@@ -75,6 +79,9 @@ python -m phoenix.surrogate.data --out data/surrogate/phoenix_surrogate_data.h5 
 
 # 2. Training on a GPU (autocvd picks a free one); --install makes it the package default
 scripts/train_surrogate.sh data/surrogate/phoenix_surrogate_data.h5 runs/surrogate_v2
+#    or on CPUs (~2.3 min per epoch on 32 cores, 40 epochs):
+python -m phoenix.surrogate.train --data data/surrogate/phoenix_surrogate_data.h5 \
+    --out runs/surrogate_v2 --gpus 0 --install
 
 # 3. Comparison with Agama: positions, velocities, recovered actions, energy, phase-space volume
 python -m phoenix.surrogate.validate --out runs/surrogate_v2/validation.json

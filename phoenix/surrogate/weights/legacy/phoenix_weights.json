@@ -13,5 +13,5 @@
     "M_bulge": [2.5e8, 6e10],
     "a_bulge": [0.5, 3.0]
   },
-  "note": "First Phoenix network (2026-11-09), trained on torus-mapped orbits of 100 potentials. The training loss was inf (one corrupt torus with |x| ~ 1e21 kpc), and the network is ~0.5 kpc / ~15 km/s off Agama in the disk and worse in the bulge; it does not conserve L_z, energy or phase-space volume. Kept only until a symmetric_mlp network has been trained. The box is the rectangle around the training potentials, whose stellar masses were tied to M_halo; M_disk and M_bulge are not independent inside it."
+  "note": "First Phoenix network (2026-11-09), trained on torus-mapped orbits of 100 potentials. The training loss was inf (one corrupt torus with |x| ~ 1e21 kpc), and the network is ~0.5 kpc / ~15 km/s off Agama in the disk and worse in the bulge; it does not conserve L_z, energy or phase-space volume. Kept for comparison (notebooks/agama_vs_nn_validation.ipynb, tests). The box is the rectangle around the training potentials, whose stellar masses were tied to M_halo; M_disk and M_bulge are not independent inside it."
 }

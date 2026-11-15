@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.serialization import msgpack_restore
 
+from phoenix.potentials.combined import NETWORK_INPUT_SCALE, POTENTIAL_PARAM_NAMES
 from phoenix.surrogate import model
 
 WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
@@ -99,6 +100,10 @@ class PhoenixMapper:
         self.j_max = tuple(float(v) for v in self.meta["j_max"])
         self.training_bounds = {k: (float(lo), float(hi))
                                 for k, (lo, hi) in self.meta["training_box"].items()}
+        # the box in the network's input convention (masses in 1e11 Msun), for the range check
+        self._box = {i: (self.training_bounds[k][0] / s, self.training_bounds[k][1] / s)
+                     for i, (k, s) in enumerate(zip(POTENTIAL_PARAM_NAMES, NETWORK_INPUT_SCALE))
+                     if k in self.training_bounds}
         if verbose:
             print(f"Phoenix surrogate: {self.architecture} from {self.weights_path}")
 
@@ -117,5 +122,26 @@ class PhoenixMapper:
 
         Returns:
             (N, 6) array (x, y, z, vx, vy, vz) in kpc and km/s. Differentiable in all inputs.
+
+        A potential outside the training box (`training_bounds`) raises a warning when the
+        inputs are concrete arrays (not inside jit or a gradient): the network extrapolates
+        there, and a zero mass gives NaN.
         """
+        self._check_potentials(potentials)
         return self._fn(self.params, jnp.asarray(actions), jnp.asarray(angles), jnp.asarray(potentials))
+
+    def _check_potentials(self, potentials):
+        try:
+            p = np.asarray(potentials, dtype=float).reshape(-1, len(POTENTIAL_PARAM_NAMES))
+        except Exception:          # traced values (jit, grad): not checkable here
+            return
+        outside = []
+        for i, (lo, hi) in self._box.items():
+            if p[:, i].min() < lo * (1 - 1e-6) or p[:, i].max() > hi * (1 + 1e-6):
+                s = NETWORK_INPUT_SCALE[i]
+                outside.append(f"{POTENTIAL_PARAM_NAMES[i]} in [{p[:, i].min() * s:.3g}, "
+                               f"{p[:, i].max() * s:.3g}] vs [{lo * s:.3g}, {hi * s:.3g}]")
+        if outside:
+            warnings.warn("Potential outside the surrogate's training box (the network "
+                          "extrapolates; a zero mass gives NaN): " + "; ".join(outside),
+                          UserWarning, stacklevel=3)
