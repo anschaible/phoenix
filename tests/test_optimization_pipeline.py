@@ -23,6 +23,7 @@ from phoenix.optimization.pipeline import (
     data_fit_loss,
     fit,
     fit_multistart,
+    fit_vi,
     log_bounds_tree,
     log_to_params,
     make_loss_fn,
@@ -34,9 +35,9 @@ from phoenix.optimization.pipeline import (
     _scatter_params,
 )
 from phoenix.potentials.potentials import (
+    isochrone_potential,
     miyamoto_nagai_potential,
     nfw_potential,
-    plummer_potential,
 )
 
 # Small, fast configuration shared by the loss/fit tests.
@@ -55,12 +56,13 @@ def obs_maps(fake_mapper, all_params):
 # POTENTIAL HELPERS
 # ==============================================================================
 def test_total_potential_raw_is_the_sum_of_its_components(pot_params):
+    """NFW + Miyamoto-Nagai + Isochrone: the potential the surrogate was trained in."""
     args = pot_params_to_tuple(pot_params)
     point = (3.0, 1.0, 0.5)
     expected = (nfw_potential(*point, pot_params['M_halo'], pot_params['a_halo']) +
                 miyamoto_nagai_potential(*point, pot_params['M_disk'],
                                          pot_params['a_disk'], pot_params['b_disk']) +
-                plummer_potential(*point, pot_params['M_bulge'], pot_params['a_bulge']))
+                isochrone_potential(*point, pot_params['M_bulge'], pot_params['a_bulge']))
     np.testing.assert_allclose(float(total_potential_raw(*point, *args)),
                                float(expected), rtol=1e-6)
 
@@ -757,9 +759,14 @@ def test_constant_ml_gives_exactly_the_mass_loss(fake_mapper, all_params):
 
     The check is made at a PERTURBED point -- at the truth every data term is exactly
     zero and the agreement would be vacuous.
+
+    Upsilon is a power of two, so dividing the weights by it is exact in float32 and
+    the comparison tests the algebra, not rounding. With Upsilon = 3 the sigma term
+    differs at ~1.5e-5 relative from float32 rounding of w / 3 alone (sigma^2 =
+    E[v^2] - E[v]^2 amplifies it); with Upsilon = 2 the kinematic terms agree exactly.
     """
     pot, disk, bulge = all_params
-    ml = (3.0, 3.0)
+    ml = (4.0, 4.0)
     obs_mass = make_observation(fake_mapper, pot, disk, bulge, **CFG)
     obs_light = make_observation(fake_mapper, pot, disk, bulge, ml_ratios=ml, **CFG)
 
@@ -843,7 +850,9 @@ def test_fit_forwards_ml_ratios_and_mass_floor(fake_mapper, all_params):
     expected = make_loss_fn(fake_mapper, obs, ml_ratios=ml, mass_floor=floor,
                             poisson_kwargs=POISSON_KW, **CFG)(
         params_to_log(init, disk, bulge), None)[0]
-    np.testing.assert_allclose(res['history']['loss'][0], float(expected), rtol=1e-5)
+    # float32 rounding between the jitted step and the eager call is ~1e-5; a different
+    # objective (other M/L, floor or Monte Carlo draw) differs by far more
+    np.testing.assert_allclose(res['history']['loss'][0], float(expected), rtol=1e-4)
 
 
 # ==============================================================================
@@ -937,3 +946,67 @@ def test_zero_poisson_weight_skips_the_penalty(fake_mapper, all_params):
     # ... and the weighted run differs from it by exactly w * penalty.
     np.testing.assert_allclose(float(loss_w) - sum(_terms(aux_w)),
                                0.5 * float(aux_w["poisson_penalty"]), rtol=1e-5)
+
+
+# ==============================================================================
+# FIXED IMPORTANCE PROPOSALS
+# ==============================================================================
+def test_fit_keeps_the_initial_proposals_by_default(fake_mapper, all_params, obs_maps):
+    """By default the importance proposals are built once, from the starting parameters,
+    so every step evaluates the same function of the parameters. The loss recorded at
+    step 1 is the objective at the parameters after step 0 -- with the starting proposals,
+    not with proposals rebuilt there."""
+    pot, disk, bulge = all_params
+    start = dict(pot, M_disk=1.3 * pot['M_disk'])
+    lw = (1.0, 1.0, 1.0, 0.0)
+    res = fit(fake_mapper, obs_maps, start, disk, bulge,
+              **_fit_kwargs(n_steps=2, loss_weights=lw))
+    h = res['history']
+    after_step0 = params_to_log(h['pot_params'][0], h['disk_df_params'][0],
+                                h['bulge_df_params'][0])
+    loss_fn = make_loss_fn(fake_mapper, obs_maps, loss_weights=lw,
+                           poisson_kwargs=POISSON_KW, **CFG)
+    with_start_proposals = float(loss_fn(after_step0,
+                                         proposal_log=params_to_log(start, disk, bulge))[0])
+    with_rebuilt_proposals = float(loss_fn(after_step0)[0])
+
+    # The history stores the parameters as float32 values, so the re-evaluation agrees to
+    # ~3e-5; rebuilt proposals change the Monte Carlo draw and the loss by ~40% here.
+    np.testing.assert_allclose(h['loss'][1], with_start_proposals, rtol=1e-3)
+    assert not np.isclose(h['loss'][1], with_rebuilt_proposals, rtol=1e-2)
+
+
+def test_make_self_consistent_truth_keeps_the_initial_proposals_by_default(fake_mapper,
+                                                                           all_params):
+    pot, disk, bulge = all_params
+    kw = dict(tune_params=('M_disk',), N_disk=200, N_bulge=100, prng_seed=5, n_steps=3,
+              poisson_kwargs=POISSON_KW)
+    default = make_self_consistent_truth(fake_mapper, pot, disk, bulge, **kw)
+    fixed = make_self_consistent_truth(fake_mapper, pot, disk, bulge, proposal_refresh=None, **kw)
+    assert default['pot_params']['M_disk'] == fixed['pot_params']['M_disk']
+    assert default['penalty_final'] == fixed['penalty_final']
+
+
+def test_fit_vi_builds_every_likelihood_from_the_initial_proposals(fake_mapper, all_params,
+                                                                   obs_maps, monkeypatch):
+    """VI evaluates the likelihood at a different draw u on every Monte Carlo sample; the
+    proposals must stay those of the initial point, or the likelihood is not a
+    deterministic function of u."""
+    from phoenix.optimization import pipeline
+    pot, disk, bulge = all_params
+    start = dict(pot, M_disk=1.1 * pot['M_disk'])
+    seen = []
+    original = pipeline.sample_and_map_particles
+
+    def spy(*args, proposal_params=None, **kwargs):
+        seen.append(proposal_params)
+        return original(*args, proposal_params=proposal_params, **kwargs)
+
+    monkeypatch.setattr(pipeline, 'sample_and_map_particles', spy)
+    res = fit_vi(fake_mapper, obs_maps, start, disk, bulge, N_disk=100, N_bulge=50,
+                 grid_size=8, prng_seed=5, n_steps=2, n_mc=1, precondition=False,
+                 n_posterior_samples=10)
+    assert np.all(np.isfinite(np.asarray(res['mu_log'])))
+    assert seen
+    for proposal_pot, proposal_disk, proposal_bulge in seen:
+        assert proposal_pot == start and proposal_disk == disk and proposal_bulge == bulge

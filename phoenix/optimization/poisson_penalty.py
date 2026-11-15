@@ -7,6 +7,9 @@ import functools
 # Import physical Gravitational constant
 from phoenix.constants import G as G_phoenix
 
+# Smallest density floor: representable in float32, and 1/_TINY stays finite.
+_TINY = 1e-30
+
 @jax.jit
 def _single_point_kde(test_x, test_y, test_z, x, y, z, weights, h):
     """
@@ -73,7 +76,99 @@ def get_density_from_potential(potential_fn: Callable, G: float = G_phoenix):
         
     return rho_fn
 
-# static_argnames is cleaner than static_argnums. JAX needs to know if 
+def poisson_density_grids(
+    x: jax.Array,
+    y: jax.Array,
+    z: jax.Array,
+    weights: jax.Array,
+    potential_fn: Callable,
+    potential_params: tuple,
+    G: float = G_phoenix,
+    h: float = 0.8,
+    grid_size: int = 30,
+    extent_x: float = 15.0,
+    extent_z: float = 10.0,
+    match_kernel: bool = False,
+    n_quad: int = 5,
+):
+    """
+    The two densities `compute_poisson_penalty` compares, on its grid in the y = 0 plane.
+
+    One is the 3D Gaussian KDE of the tracers (the density the DF produces), the other
+    the density that sources the potential, Laplace(Phi) / (4 pi G), convolved with the
+    same kernel when `match_kernel` is set. Use it to see *where* a model is or is not
+    self-consistent; the arguments mean the same as in `compute_poisson_penalty`.
+
+    Returns:
+        tuple: (tracer_rho, analytic_rho, X_centers, Z_centers). The two densities have
+        shape (grid_size, grid_size), rows along z and columns along x, in the units of
+        `weights` per kpc^3, and are clamped at zero. `X_centers`, `Z_centers` are the
+        pixel centres (kpc).
+    """
+    # 1. Grid Definition (Slice at y=0)
+    dx = 2.0 * extent_x / grid_size
+    dz = 2.0 * extent_z / grid_size
+
+    X_centers = jnp.linspace(-extent_x + dx/2, extent_x - dx/2, grid_size)
+    Z_centers = jnp.linspace(-extent_z + dz/2, extent_z - dz/2, grid_size)
+
+    # 2. Calculate DF Density on the Grid using Vectorized 3D KDE
+    # Broadcast shapes: (grid_z, grid_x, N_particles)
+    # Evaluates distance from every pixel on the y=0 plane to EVERY 3D particle
+    dx_arr = X_centers[None, :, None] - x[None, None, :]
+    dz_arr = Z_centers[:, None, None] - z[None, None, :]
+    dy_arr = 0.0 - y[None, None, :]  # Evaluating at the y=0 cross-section
+
+    dist_sq = dx_arr**2 + dy_arr**2 + dz_arr**2
+
+    # 3D Gaussian kernel normalization: 1 / (h * sqrt(2pi))^3
+    norm = 1.0 / ((h * jnp.sqrt(2.0 * jnp.pi)) ** 3)
+    kernel = norm * jnp.exp(-0.5 * dist_sq / h**2)
+
+    # Summing over particles (axis -1) gives a (grid_z, grid_x) map of volume densities
+    df_rho_grid = jnp.sum(weights[None, None, :] * kernel, axis=-1)
+
+    # 3. Calculate True Physics Density directly from the Potential (Poisson equation)
+    rho_fn = get_density_from_potential(potential_fn, G)
+
+    # Create a 2D meshgrid of coordinates for the analytic evaluation
+    X_mesh, Z_mesh = jnp.meshgrid(X_centers, Z_centers)
+
+    if match_kernel:
+        # Convolve the analytic density with the SAME Gaussian kernel used above,
+        # so both sides are compared at matched resolution. Gauss-Hermite nodes
+        # for a Gaussian of width h: offsets sqrt(2)*h*t_i with weights w_i/sqrt(pi).
+        # The offsets are built with jnp so that `h` may be traced (passed under jit).
+        t_nodes, w_nodes = np.polynomial.hermite.hermgauss(n_quad)
+        offsets = jnp.sqrt(2.0) * h * jnp.asarray(t_nodes)
+        w_nodes = w_nodes / np.sqrt(np.pi)
+        ox, oy, oz = jnp.meshgrid(offsets, offsets, offsets, indexing='ij')
+        wx, wy, wz = np.meshgrid(w_nodes, w_nodes, w_nodes, indexing='ij')
+        node_off = jnp.stack([ox.ravel(), oy.ravel(), oz.ravel()], axis=1)
+        node_w = jnp.asarray((wx * wy * wz).ravel())
+
+        def _rho_shifted(off):
+            return jax.vmap(
+                lambda x_val, z_val: rho_fn(x_val + off[0], off[1], z_val + off[2],
+                                            *potential_params)
+            )(X_mesh.flatten(), Z_mesh.flatten())
+
+        shifted = jax.vmap(_rho_shifted)(node_off)              # (n_quad**3, grid**2)
+        analytic_rho_flat = jnp.sum(node_w[:, None] * shifted, axis=0)
+    else:
+        # vmap the analytic density function over the flattened grid coordinates
+        vmap_rho = jax.vmap(lambda x_val, z_val: rho_fn(x_val, 0.0, z_val, *potential_params))
+        analytic_rho_flat = vmap_rho(X_mesh.flatten(), Z_mesh.flatten())
+
+    # Reshape back to (grid_size, grid_size). Clamp at zero: a combined potential can
+    # yield a slightly negative Laplacian in places, and log10 of a negative value is
+    # NaN, which would poison the gradient for the whole run.
+    analytic_rho_grid = jnp.maximum(analytic_rho_flat.reshape(grid_size, grid_size), 0.0)
+    df_rho_grid = jnp.maximum(df_rho_grid, 0.0)
+    return df_rho_grid, analytic_rho_grid, X_centers, Z_centers
+
+
+# static_argnames is cleaner than static_argnums. JAX needs to know if
 # grid_size changes, because changing grid dimensions requires recompilation.
 @functools.partial(jax.jit, static_argnames=('potential_fn', 'grid_size', 'shape_only',
                                              'match_kernel', 'n_quad'))
@@ -95,11 +190,12 @@ def compute_poisson_penalty(
     n_quad: int = 5,
 ) -> float:
     """
-    Computes a differentiable physics penalty forcing the neural network's mapped 
+    Computes a differentiable physics penalty forcing the neural network's mapped
     phase-space density to match the true analytical density generating the potential.
 
-    Instead of 1D anchors, this evaluates the 3D volume density over a full 2D 
-    cross-sectional grid (slice plane at y=0) in the x-z plane.
+    Instead of 1D anchors, this evaluates the 3D volume density over a full 2D
+    cross-sectional grid (slice plane at y=0) in the x-z plane. The two density grids
+    are those of `poisson_density_grids`.
 
     Args:
         x, y, z (Array): Arrays of particle coordinates from the NN mapped phase-space.
@@ -138,66 +234,9 @@ def compute_poisson_penalty(
         float: The scalar penalty (Mean Squared Error in log-space) over the pixels
         where the tracer population actually has support.
     """
-
-    # 1. Grid Definition (Slice at y=0)
-    dx = 2.0 * extent_x / grid_size
-    dz = 2.0 * extent_z / grid_size
-
-    X_centers = jnp.linspace(-extent_x + dx/2, extent_x - dx/2, grid_size)
-    Z_centers = jnp.linspace(-extent_z + dz/2, extent_z - dz/2, grid_size)
-
-    # 2. Calculate DF Density on the Grid using Vectorized 3D KDE
-    # Broadcast shapes: (grid_z, grid_x, N_particles)
-    # Evaluates distance from every pixel on the y=0 plane to EVERY 3D particle
-    dx_arr = X_centers[None, :, None] - x[None, None, :]
-    dz_arr = Z_centers[:, None, None] - z[None, None, :]
-    dy_arr = 0.0 - y[None, None, :]  # Evaluating at the y=0 cross-section
-
-    dist_sq = dx_arr**2 + dy_arr**2 + dz_arr**2
-
-    # 3D Gaussian kernel normalization: 1 / (h * sqrt(2pi))^3
-    norm = 1.0 / ((h * jnp.sqrt(2.0 * jnp.pi)) ** 3)
-    kernel = norm * jnp.exp(-0.5 * dist_sq / h**2)
-
-    # Summing over particles (axis -1) gives a (grid_z, grid_x) map of volume densities
-    df_rho_grid = jnp.sum(weights[None, None, :] * kernel, axis=-1)
-
-    # 3. Calculate True Physics Density directly from the Potential (Poisson equation)
-    rho_fn = get_density_from_potential(potential_fn, G)
-
-    # Create a 2D meshgrid of coordinates for the analytic evaluation
-    X_mesh, Z_mesh = jnp.meshgrid(X_centers, Z_centers)
-
-    if match_kernel:
-        # Convolve the analytic density with the SAME Gaussian kernel used above,
-        # so both sides are compared at matched resolution. Gauss-Hermite nodes
-        # for a Gaussian of width h: offsets sqrt(2)*h*t_i with weights w_i/sqrt(pi).
-        t_nodes, w_nodes = np.polynomial.hermite.hermgauss(n_quad)
-        offsets = np.sqrt(2.0) * h * t_nodes
-        w_nodes = w_nodes / np.sqrt(np.pi)
-        ox, oy, oz = np.meshgrid(offsets, offsets, offsets, indexing='ij')
-        wx, wy, wz = np.meshgrid(w_nodes, w_nodes, w_nodes, indexing='ij')
-        node_off = jnp.asarray(np.stack([ox.ravel(), oy.ravel(), oz.ravel()], axis=1))
-        node_w = jnp.asarray((wx * wy * wz).ravel())
-
-        def _rho_shifted(off):
-            return jax.vmap(
-                lambda x_val, z_val: rho_fn(x_val + off[0], off[1], z_val + off[2],
-                                            *potential_params)
-            )(X_mesh.flatten(), Z_mesh.flatten())
-
-        shifted = jax.vmap(_rho_shifted)(node_off)              # (n_quad**3, grid**2)
-        analytic_rho_flat = jnp.sum(node_w[:, None] * shifted, axis=0)
-    else:
-        # vmap the analytic density function over the flattened grid coordinates
-        vmap_rho = jax.vmap(lambda x_val, z_val: rho_fn(x_val, 0.0, z_val, *potential_params))
-        analytic_rho_flat = vmap_rho(X_mesh.flatten(), Z_mesh.flatten())
-
-    # Reshape back to (grid_size, grid_size). Clamp at zero: a combined potential can
-    # yield a slightly negative Laplacian in places, and log10 of a negative value is
-    # NaN, which would poison the gradient for the whole run.
-    analytic_rho_grid = jnp.maximum(analytic_rho_flat.reshape(grid_size, grid_size), 0.0)
-    df_rho_grid = jnp.maximum(df_rho_grid, 0.0)
+    df_rho_grid, analytic_rho_grid, _, _ = poisson_density_grids(
+        x, y, z, weights, potential_fn, potential_params, G=G, h=h, grid_size=grid_size,
+        extent_x=extent_x, extent_z=extent_z, match_kernel=match_kernel, n_quad=n_quad)
 
     # 4. Density Shape Penalty (Log-Space MSE) over the tracer-supported region
     # Restrict to pixels where the tracer population actually has mass. Outside the
@@ -207,9 +246,15 @@ def compute_poisson_penalty(
     n_pix = jnp.maximum(jnp.sum(mask), 1)
 
     # Relative (not absolute) floors, so the regularization scales with the data
-    # instead of depending on the physical units of the density.
-    eps_model = 1e-6 * jnp.max(df_rho_grid)
-    eps_target = 1e-6 * jnp.max(analytic_rho_grid)
+    # instead of depending on the physical units of the density. They must also stay
+    # strictly positive. If no tracer reaches the grid (e.g. at a far-off start the
+    # surrogate maps every particle tens of kpc away) the KDE is identically zero, so a
+    # purely relative floor is 0 as well and log10(0) = -inf. The masked-out pixels then
+    # multiply their zero cotangent by that infinite derivative, which in reverse mode
+    # is NaN for every parameter at once. The penalty itself is 0 in that case: with no
+    # pixel passing the mask it has nothing to compare.
+    eps_model = jnp.maximum(1e-6 * jnp.max(df_rho_grid), _TINY)
+    eps_target = jnp.maximum(1e-6 * jnp.max(analytic_rho_grid), _TINY)
     diff_grid = jnp.log10(df_rho_grid + eps_model) - jnp.log10(analytic_rho_grid + eps_target)
 
     if shape_only:

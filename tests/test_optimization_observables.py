@@ -11,7 +11,11 @@ import numpy as np
 import pytest
 
 from phoenix.distribution_functions.spheroid import f_double_power_law
+from phoenix.distribution_functions.sampling import effective_sample_size
 from phoenix.optimization.observables import (
+    EMPTY_PIXEL_FRAC,
+    NETWORK_J_MAX,
+    truncate_to_network_range,
     apply_mass_to_light,
     spheroid_df_wrapper,
     sample_and_map_particles,
@@ -25,10 +29,36 @@ from phoenix.optimization.observables import (
 MAP_KEYS = ('mass', 'v_rot', 'sigma', 'x_edges', 'z_edges')
 
 
-def _v_phi(x, y, vx, vy):
-    """Azimuthal velocity, reconstructed the same way `sample_and_map_particles` does."""
-    R = np.maximum(np.sqrt(x**2 + y**2), 0.05)
-    return (x * vy - y * vx) / R
+def _v_phi(x, y, vx, vy, centre=(0.0, 0.0)):
+    """Azimuthal velocity about `centre` in the x-y plane."""
+    dx, dy = x - centre[0], y - centre[1]
+    return (dx * vy - dy * vx) / np.sqrt(dx**2 + dy**2)
+
+
+def _v_R(x, y, vx, vy, centre=(0.0, 0.0)):
+    """Cylindrical radial velocity about `centre` in the x-y plane."""
+    dx, dy = x - centre[0], y - centre[1]
+    return (dx * vx + dy * vy) / np.sqrt(dx**2 + dy**2)
+
+
+def _bulge_centre(out, n_disk):
+    """Unweighted x-y centroid of the bulge particles that carry weight, the axis
+    `sample_and_map_particles` flips about."""
+    x, y, w = out[0][n_disk:], out[1][n_disk:], out[6][n_disk:]
+    keep = w > 0
+    return x[keep].mean(), y[keep].mean()
+
+
+class _OffsetMapper:
+    """Displaces the whole mapped galaxy, as the trained surrogate does (~1 kpc)."""
+
+    def __init__(self, mapper, offset):
+        self.mapper = mapper
+        self.offset = jnp.asarray(offset)
+
+    def map_to_phase_space(self, actions, angles, potentials):
+        ps = self.mapper.map_to_phase_space(actions, angles, potentials)
+        return ps.at[:, :3].add(self.offset)
 
 
 # ==============================================================================
@@ -105,11 +135,18 @@ def test_spheroid_corotation_flips_only_the_bulge_azimuthal_velocity(fake_mapper
     for i in (0, 1, 2, 5, 6):
         np.testing.assert_array_equal(pro[i], retro[i])
 
-    vphi_pro = _v_phi(pro[0], pro[1], pro[3], pro[4])
-    vphi_retro = _v_phi(retro[0], retro[1], retro[3], retro[4])
+    # the disk velocities are returned exactly as mapped
+    for i in (3, 4):
+        np.testing.assert_array_equal(pro[i][:n_disk], retro[i][:n_disk])
 
-    np.testing.assert_allclose(vphi_pro[:n_disk], vphi_retro[:n_disk], rtol=1e-5, atol=1e-4)
-    np.testing.assert_allclose(vphi_pro[n_disk:], -vphi_retro[n_disk:], rtol=1e-4, atol=1e-3)
+    # about the bulge's own centroid, v_phi changes sign and v_R does not
+    centre = _bulge_centre(pro, n_disk)
+    bulge_pro = [pro[i][n_disk:] for i in (0, 1, 3, 4)]
+    bulge_retro = [retro[i][n_disk:] for i in (0, 1, 3, 4)]
+    np.testing.assert_allclose(_v_phi(*bulge_pro, centre=centre),
+                               -_v_phi(*bulge_retro, centre=centre), rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(_v_R(*bulge_pro, centre=centre),
+                               _v_R(*bulge_retro, centre=centre), rtol=1e-4, atol=1e-3)
 
 
 def test_spheroid_corotation_half_gives_a_mix_of_both_signs(fake_mapper, all_params):
@@ -119,7 +156,8 @@ def test_spheroid_corotation_half_gives_a_mix_of_both_signs(fake_mapper, all_par
     out = [np.asarray(a) for a in sample_and_map_particles(
         fake_mapper, pot, disk, bulge, N_disk=n_disk, N_bulge=n_bulge,
         prng_seed=5, spheroid_corotation=0.5)]
-    vphi_bulge = _v_phi(*[a[n_disk:] for a in (out[0], out[1], out[3], out[4])])
+    vphi_bulge = _v_phi(*[a[n_disk:] for a in (out[0], out[1], out[3], out[4])],
+                        centre=_bulge_centre(out, n_disk))
     assert np.any(vphi_bulge > 0) and np.any(vphi_bulge < 0)
 
 
@@ -138,6 +176,95 @@ def test_sample_and_map_particles_is_differentiable(fake_mapper, all_params):
     assert np.isfinite(float(g_mass)) and np.isfinite(float(g_rd))
     assert float(g_mass) != 0.0
     assert float(g_rd) != 0.0
+
+
+class _RecordingMapper:
+    """Passes everything through to `mapper` and keeps the actions it was asked to map."""
+
+    def __init__(self, mapper):
+        self.mapper = mapper
+        self.actions = None
+
+    def map_to_phase_space(self, actions, angles, potentials):
+        self.actions = np.asarray(actions)
+        return self.mapper.map_to_phase_space(actions, angles, potentials)
+
+
+def test_truncate_to_network_range_zeroes_only_the_outside():
+    """Each action is held to its own limit (|J_phi| for either sense of rotation);
+    candidates on the boundary are kept."""
+    Jr_max, Jz_max, Jphi_max = NETWORK_J_MAX
+    cand = jnp.array([[1.0, 1.0, 100.0],
+                      [Jr_max, Jz_max, -Jphi_max],
+                      [Jr_max + 1.0, 1.0, 100.0],
+                      [1.0, Jz_max + 1.0, 100.0],
+                      [1.0, 1.0, -(Jphi_max + 1.0)]])
+    w = jnp.arange(1.0, 6.0)
+    np.testing.assert_array_equal(np.asarray(truncate_to_network_range(cand, w)),
+                                  [1.0, 2.0, 0.0, 0.0, 0.0])
+
+
+def test_importance_sampler_puts_no_mass_outside_the_network_range(fake_mapper, all_params):
+    """Candidates beyond the surrogate's training range carry no weight, and the rest
+    still carry the full component masses."""
+    pot, disk, bulge = all_params
+    # with J0 = 2000 a large fraction of the bulge DF lies beyond J = 1500
+    bulge = dict(bulge, J0_spheroid=2000.0)
+    n_disk, n_bulge = 200, 400
+    mapper = _RecordingMapper(fake_mapper)
+    *_, w = sample_and_map_particles(mapper, pot, disk, bulge, N_disk=n_disk,
+                                     N_bulge=n_bulge, prng_seed=0, sampler='importance')
+    w = np.asarray(w)
+    outside = np.any(np.abs(mapper.actions) > np.asarray(NETWORK_J_MAX), axis=1)
+    assert outside[n_disk:].sum() > 50
+    assert np.all(w[outside] == 0.0)
+    np.testing.assert_allclose(w[:n_disk].sum(), pot['M_disk'], rtol=1e-5)
+    np.testing.assert_allclose(w[n_disk:].sum(), pot['M_bulge'], rtol=1e-5)
+
+
+def test_importance_sampler_disk_weights_are_close_to_uniform(fake_mapper, all_params):
+    """The disk proposal follows the qDF, so the disk weights must be nearly uniform.
+    Independent exponentials with fixed scales gave an ESS of a few per cent of N."""
+    pot, disk, bulge = all_params
+    n_disk = 4000
+    *_, w = sample_and_map_particles(fake_mapper, pot, disk, bulge, N_disk=n_disk,
+                                     N_bulge=16, prng_seed=0, sampler='importance')
+    assert float(effective_sample_size(w[:n_disk])) > 0.5 * n_disk
+
+
+def test_importance_sampler_bulge_weights_are_equal(fake_mapper, all_params):
+    """The bulge proposal is exactly proportional to the double power law, so at the
+    proposal parameters every bulge candidate inside the network range has the same weight."""
+    pot, disk, bulge = all_params
+    n_disk, n_bulge = 16, 2000
+    *_, w = sample_and_map_particles(fake_mapper, pot, disk, bulge, N_disk=n_disk,
+                                     N_bulge=n_bulge, prng_seed=0, sampler='importance')
+    w_bulge = np.asarray(w[n_disk:])
+    inside = w_bulge > 0.0
+    assert inside.mean() > 0.95
+    np.testing.assert_allclose(w_bulge[inside], w_bulge[inside].mean(), rtol=1e-4)
+
+
+def test_fixed_proposal_params_keep_the_bulge_candidates(fake_mapper, all_params):
+    """The bulge proposal's candidates move strongly with the shape parameters when it is
+    rebuilt from them, which a fit's gradient cannot see. With `proposal_params` fixed, a
+    change of any bulge parameter may only change the weights."""
+    pot, disk, bulge = all_params
+    n_disk, n_bulge = 16, 500
+    mapper = _RecordingMapper(fake_mapper)
+    fixed = (pot, disk, bulge)
+
+    def bulge_actions(proposal_params=None, **update):
+        sample_and_map_particles(mapper, pot, disk, dict(bulge, **update), N_disk=n_disk,
+                                 N_bulge=n_bulge, prng_seed=0, sampler='importance',
+                                 proposal_params=proposal_params)
+        return mapper.actions[n_disk:].copy()
+
+    base = bulge_actions()
+    for name in ('J0_spheroid', 'Gamma_spheroid', 'Beta_spheroid', 'eta_spheroid'):
+        moved = {name: 1.05 * bulge[name]}
+        np.testing.assert_array_equal(bulge_actions(fixed, **moved), base)
+        assert not np.array_equal(bulge_actions(**moved), base)
 
 
 # ==============================================================================
@@ -202,14 +329,16 @@ def test_bin_maps_dispersion_of_two_opposite_velocities():
 
 
 def test_bin_maps_kinematics_are_zeroed_in_empty_pixels():
-    """Pixels below the mass threshold must not carry spurious kinematics."""
+    """Pixels below the (relative) weight threshold must not carry spurious kinematics,
+    and every pixel above it carries the particle's velocity."""
     maps = bin_maps(jnp.array([0.0]), jnp.array([0.0]), jnp.array([100.0]),
                     jnp.array([1.0]), grid_size=20, soft_bin_h=0.2)
     mass = np.asarray(maps['mass'])
-    empty = mass <= 1e-5
-    assert empty.any()
+    empty = mass <= EMPTY_PIXEL_FRAC * mass.sum()
+    assert empty.any() and not empty.all()
     np.testing.assert_array_equal(np.asarray(maps['v_rot'])[empty], 0.0)
     np.testing.assert_allclose(np.asarray(maps['sigma'])[empty], 1e-6, rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(maps['v_rot'])[~empty], 100.0, rtol=1e-5)
 
 
 def test_bin_maps_default_bandwidth_is_quarter_pixel():
@@ -361,13 +490,31 @@ def test_render_maps_batched_matches_the_unchunked_render(fake_mapper, all_param
         np.testing.assert_allclose(np.asarray(got[k]), np.asarray(expected[k]))
 
 
-def test_render_maps_batched_handles_a_ragged_final_chunk(fake_mapper, all_params):
-    """N is not a multiple of `chunk`: every particle must still be binned once."""
+def test_render_maps_batched_honours_proposal_params(fake_mapper, all_params):
+    """A fit with fixed proposals is rendered through the same proposals: the batched
+    render must use `proposal_params` exactly as `generate_edge_on_maps` does."""
     pot, disk, bulge = all_params
-    maps = render_maps_batched(fake_mapper, pot, disk, bulge, N_disk=50, N_bulge=25,
-                               grid_size=16, soft_bin_h=1.0, chunk=20, prng_seed=2)
-    total = pot['M_disk'] + pot['M_bulge']
-    np.testing.assert_allclose(float(jnp.sum(maps['mass'])), total, rtol=1e-2)
+    other = (dict(pot, M_disk=1.2 * pot['M_disk']), disk, dict(bulge, J0_spheroid=80.0))
+    kw = dict(N_disk=48, N_bulge=32, grid_size=12, prng_seed=4, soft_bin_h=1.2)
+    expected = generate_edge_on_maps(fake_mapper, pot, disk, bulge, proposal_params=other, **kw)
+    got = render_maps_batched(fake_mapper, pot, disk, bulge, chunk=20, proposal_params=other, **kw)
+    default = render_maps_batched(fake_mapper, pot, disk, bulge, chunk=20, **kw)
+
+    np.testing.assert_allclose(np.asarray(got['mass']), np.asarray(expected['mass']), rtol=1e-4)
+    assert not np.allclose(np.asarray(got['mass']), np.asarray(default['mass']), rtol=1e-3)
+
+
+def test_render_maps_batched_handles_a_ragged_final_chunk(fake_mapper, all_params):
+    """N is not a multiple of `chunk`: every particle must still be binned once.
+
+    Compared with the unchunked render rather than with M_disk + M_bulge, because the
+    importance-sampled disk of the toy FakeMapper reaches beyond the grid."""
+    pot, disk, bulge = all_params
+    kw = dict(N_disk=50, N_bulge=25, grid_size=16, soft_bin_h=1.0, prng_seed=2)
+    maps = render_maps_batched(fake_mapper, pot, disk, bulge, chunk=20, **kw)
+    expected = generate_edge_on_maps(fake_mapper, pot, disk, bulge, **kw)
+    np.testing.assert_allclose(float(jnp.sum(maps['mass'])),
+                               float(jnp.sum(expected['mass'])), rtol=1e-5)
 
 
 # ==============================================================================
@@ -496,8 +643,12 @@ def test_constant_ml_only_rescales_the_first_map(fake_mapper, all_params):
 
     well_above = np.asarray(light['mass']) > 1e-3
     assert well_above.sum() > 10          # the comparison is not vacuous
+    # sigma = sqrt(<v^2> - <v>^2) cancels in float32, so where the true dispersion is ~0
+    # (a pixel dominated by one tracer) it is only known to ~sqrt(eps) |v| ~ 3e-4 |v|:
+    # both maps' tolerances scale with the velocities, not with sigma alone.
+    v_scale = float(np.abs(np.asarray(mass['v_rot'])).max())
     for key in ('v_rot', 'sigma'):
-        scale = max(float(np.abs(np.asarray(mass[key])).max()), 1.0)
+        scale = max(float(np.abs(np.asarray(mass[key])).max()), v_scale, 1.0)
         np.testing.assert_allclose(np.asarray(light[key])[well_above],
                                    np.asarray(mass[key])[well_above],
                                    rtol=1e-3, atol=1e-3 * scale)
@@ -528,3 +679,124 @@ def test_render_maps_batched_honours_ml_ratios(fake_mapper, all_params):
         scale = max(float(np.abs(np.asarray(ref[key])).max()), 1.0)
         np.testing.assert_allclose(np.asarray(got[key]), np.asarray(ref[key]),
                                    rtol=1e-3, atol=1e-3 * scale)
+
+
+# ==============================================================================
+# REGRESSIONS: bulge-flip axis, relative empty-pixel threshold, sampler default
+# ==============================================================================
+def test_spheroid_corotation_does_not_depend_on_where_the_galaxy_sits(fake_mapper, all_params):
+    """The trained surrogate places the galaxy ~1 kpc off the origin. The bulge flip is
+    defined about the bulge's own centroid, so displacing the mapped galaxy must
+    displace the particles and leave every velocity unchanged. (Flipping about the
+    origin instead mixes v_R into v_phi and gives the bulge a spurious bulk motion.)"""
+    pot, disk, bulge = all_params
+    offset = np.array([1.5, 0.3, -0.2])
+    kw = dict(N_disk=48, N_bulge=64, prng_seed=4, spheroid_corotation=0.3)
+    ref = [np.asarray(a) for a in sample_and_map_particles(
+        fake_mapper, pot, disk, bulge, **kw)]
+    moved = [np.asarray(a) for a in sample_and_map_particles(
+        _OffsetMapper(fake_mapper, offset), pot, disk, bulge, **kw)]
+
+    for i in range(3):
+        np.testing.assert_allclose(moved[i], ref[i] + offset[i], rtol=1e-5, atol=1e-5)
+    for i in (3, 4, 5, 6):
+        np.testing.assert_allclose(moved[i], ref[i], rtol=1e-4, atol=1e-3)
+
+
+def test_bin_maps_empty_pixel_threshold_is_relative():
+    """Rescaling every weight (Msun -> normalised weights) must rescale the first map and
+    leave the kinematics untouched, including which pixels count as empty. (Only for
+    totals below ~1e-2 does the float32 guard EMPTY_PIXEL_FLOOR take over.)"""
+    rng = np.random.default_rng(1)
+    n = 400
+    x = jnp.asarray(rng.normal(0.0, 3.0, n))
+    z = jnp.asarray(rng.normal(0.0, 1.0, n))
+    vy = jnp.asarray(rng.normal(50.0, 30.0, n))
+    w = jnp.asarray(rng.uniform(0.5, 1.5, n))
+    w = w / jnp.sum(w)
+    big = bin_maps(x, z, vy, w * 1e11, grid_size=24, soft_bin_h=0.5)
+    small = bin_maps(x, z, vy, w, grid_size=24, soft_bin_h=0.5)
+
+    # Far kernel tails underflow float32 in the small-weight map, hence the atol.
+    big_mass = np.asarray(big['mass'])
+    np.testing.assert_allclose(np.asarray(small['mass']) * 1e11, big_mass,
+                               rtol=1e-4, atol=1e-6 * big_mass.max())
+    np.testing.assert_array_equal(np.asarray(small['v_rot']) == 0.0,
+                                  np.asarray(big['v_rot']) == 0.0)
+    # Absolute tolerances in km/s: single-particle pixels have sigma ~ 0, where float32
+    # rounding of the two weightings differs at the 0.01 km/s level.
+    np.testing.assert_allclose(np.asarray(small['v_rot']), np.asarray(big['v_rot']),
+                               rtol=1e-4, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(small['sigma']), np.asarray(big['sigma']),
+                               rtol=1e-3, atol=0.1)
+
+
+def test_sampler_defaults_to_importance_everywhere():
+    """The mock (`make_observation`) and the fit must sample the same way by default, and
+    the default must be the sampler whose tracers actually follow the DF."""
+    import inspect
+    from phoenix.optimization import pipeline
+
+    funcs = [sample_and_map_particles, render_maps_batched, generate_edge_on_maps,
+             pipeline.make_observation, pipeline.make_loss_fn, pipeline.fit,
+             pipeline.make_self_consistent_truth, pipeline.fit_vi]
+    for f in funcs:
+        assert inspect.signature(f).parameters['sampler'].default == 'importance', f.__name__
+
+
+def test_bin_maps_gradient_is_finite_when_only_kernel_tails_reach_the_grid():
+    """A far-off start of a fit can leave every particle outside the grid, so the map
+    holds only kernel tails (~1e-26 here). Such pixels must count as empty: dividing by
+    so small a mass overflows 1/mass^2 in float32 and makes every gradient NaN."""
+    z = jnp.array([0.0, 0.3])
+
+    def scalar(x, w, vy):
+        maps = bin_maps(x, z, vy, w, grid_size=14)
+        return jnp.sum(maps['v_rot']) + jnp.sum(maps['sigma'])
+
+    x, w, vy = jnp.array([19.7, 19.9]), jnp.array([1.0, 2.0]), jnp.array([100.0, -50.0])
+    assert 0.0 < float(jnp.sum(bin_maps(x, z, vy, w, grid_size=14)['mass'])) < 1e-20
+
+    for g in jax.grad(scalar, argnums=(0, 1, 2))(x, w, vy):
+        assert np.all(np.isfinite(np.asarray(g)))
+    _, tangent = jax.jvp(lambda xx: scalar(xx, w, vy), (x,), (jnp.ones(2),))
+    assert np.isfinite(float(tangent))
+
+
+def test_bulge_flip_axis_follows_a_rigid_shift_in_the_gradient_too(fake_mapper, all_params):
+    """The surrogate's offset moves with the potential parameters. Because the flip axis is
+    the bulge centroid computed from the (differentiable) positions, a rigid shift of the
+    mapped galaxy must not change any velocity, to first order either. With the axis
+    frozen, the shift would leak into every bulge velocity through e_phi."""
+    pot, disk, bulge = all_params
+    direction = jnp.array([1.0, 0.5, -0.2])
+
+    def velocities(shift):
+        mapper = _OffsetMapper(fake_mapper, direction * shift)
+        out = sample_and_map_particles(mapper, pot, disk, bulge, N_disk=16, N_bulge=48,
+                                       prng_seed=4, spheroid_corotation=0.3)
+        return jnp.stack(out[3:6])
+
+    _, tangent = jax.jvp(velocities, (1.5,), (1.0,))
+    np.testing.assert_allclose(np.asarray(tangent), 0.0, atol=1e-3)
+
+
+def test_bulge_flip_axis_does_not_depend_on_the_weights(fake_mapper, all_params):
+    """The flip axis is the UNWEIGHTED bulge centroid, so parameters that only change the
+    importance weights (here Beta_spheroid, with the proposals held fixed) must leave every
+    velocity unchanged. With a weighted centroid the axis would move with the weights, and
+    so would the velocities; a stop_gradient on those weights would hide the movement from
+    the gradient, which then disagrees with the objective."""
+    pot, disk, bulge = all_params
+    n_disk = 16
+    kw = dict(N_disk=n_disk, N_bulge=64, prng_seed=4, spheroid_corotation=0.5,
+              proposal_params=(pot, disk, bulge))
+    a = [np.asarray(v) for v in sample_and_map_particles(fake_mapper, pot, disk, bulge, **kw)]
+    b = [np.asarray(v) for v in sample_and_map_particles(
+        fake_mapper, pot, disk, dict(bulge, Beta_spheroid=1.2 * bulge['Beta_spheroid']), **kw)]
+
+    for i in range(3):        # same candidates: Beta enters the bulge weights only ...
+        np.testing.assert_array_equal(a[i], b[i])
+    assert not np.allclose(a[6][n_disk:], b[6][n_disk:])    # ... and it does change them
+    for i in (3, 4, 5):
+        np.testing.assert_array_equal(a[i], b[i])

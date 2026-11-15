@@ -15,6 +15,7 @@ from phoenix.optimization.poisson_penalty import (
     _single_point_kde,
     get_density_from_potential,
     compute_poisson_penalty,
+    poisson_density_grids,
 )
 from phoenix.potentials.potentials import (
     plummer_potential,
@@ -286,15 +287,32 @@ def test_penalty_match_kernel_runs_for_several_quadrature_orders(n_quad):
     assert np.isfinite(float(p)) and float(p) >= 0.0
 
 
-@pytest.mark.xfail(reason="match_kernel builds the Gauss-Hermite nodes with numpy, "
-                          "so a traced `h` raises TracerArrayConversionError; only "
-                          "the default `h` (never traced) works",
-                   raises=jax.errors.TracerArrayConversionError, strict=False)
 def test_penalty_match_kernel_accepts_an_explicit_bandwidth():
+    """An explicitly passed `h` is traced under jit; the quadrature nodes must cope."""
     x, y, z, w = _plummer_sphere(n=200)
-    compute_poisson_penalty(x, y, z, w, plummer_potential,
-                            (M_PLUMMER, A_PLUMMER), grid_size=8, h=0.8,
-                            match_kernel=True, n_quad=3)
+    kw = dict(grid_size=8, match_kernel=True, n_quad=3)
+    explicit = compute_poisson_penalty(x, y, z, w, plummer_potential,
+                                       (M_PLUMMER, A_PLUMMER), h=0.8, **kw)
+    default = compute_poisson_penalty(x, y, z, w, plummer_potential,
+                                      (M_PLUMMER, A_PLUMMER), **kw)
+    np.testing.assert_allclose(float(explicit), float(default), rtol=1e-6)
+
+
+def test_density_grids_are_what_the_penalty_compares():
+    """`poisson_density_grids` exposes the two densities; recomputing the shape-only
+    log-MSE from them must give the penalty."""
+    x, y, z, w = _plummer_sphere(n=1500)
+    kw = dict(grid_size=10, match_kernel=True, n_quad=3)
+    rho_t, rho_a, xc, zc = poisson_density_grids(x, y, z, w, plummer_potential,
+                                                 (M_PLUMMER, A_PLUMMER), **kw)
+    assert rho_t.shape == rho_a.shape == (10, 10) and xc.shape == zc.shape == (10,)
+    rho_t, rho_a = np.asarray(rho_t, dtype=np.float64), np.asarray(rho_a, dtype=np.float64)
+    mask = rho_t > 1e-2 * rho_t.max()
+    d = (np.log10(rho_t + 1e-6 * rho_t.max()) - np.log10(rho_a + 1e-6 * rho_a.max()))[mask]
+    expected = np.mean((d - d.mean()) ** 2)
+    got = float(compute_poisson_penalty(x, y, z, w, plummer_potential,
+                                        (M_PLUMMER, A_PLUMMER), **kw))
+    np.testing.assert_allclose(got, expected, rtol=1e-4)
 
 
 def test_penalty_gradients_are_finite_in_tracers_and_potential():
@@ -308,6 +326,22 @@ def test_penalty_gradients_are_finite_in_tracers_and_potential():
     assert np.all(np.isfinite(np.asarray(gx)))
     assert np.all(np.isfinite(np.asarray(gw)))
     assert np.isfinite(float(ga)) and float(ga) != 0.0
+
+
+def test_penalty_gradient_is_finite_when_no_tracer_reaches_the_grid():
+    """With every tracer far off the grid the KDE is identically zero. The density floor
+    must stay positive then: a purely relative floor is 0 as well, log10(0) = -inf, and
+    reverse mode turns the masked pixels' zero cotangent into NaN for every input."""
+    x, y, z, w = _plummer_sphere(n=300)
+
+    def penalty(x, w, a):
+        return compute_poisson_penalty(x + 200.0, y, z, w, plummer_potential,
+                                       (M_PLUMMER, a), grid_size=8, h=0.8,
+                                       match_kernel=True, n_quad=3)
+
+    assert float(penalty(x, w, A_PLUMMER)) == 0.0
+    for g in jax.grad(penalty, argnums=(0, 1, 2))(x, w, A_PLUMMER):
+        assert np.all(np.isfinite(np.asarray(g)))
 
 
 @pytest.mark.parametrize("grid_size", [8, 12])

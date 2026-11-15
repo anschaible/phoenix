@@ -80,7 +80,10 @@ def quasi_isothermal_df(
     sigZ_safe = sigZ #jnp.clip(sigZ, 1e-7, None)
     L0_safe = L0 #jnp.clip(L0, 1e-7, None)
 
-    pref = (Om * Sigma) / (2.0 * jnp.pi**2 * sigR_safe**2 * sigZ_safe**2 * kap_safe)
+    # Binney & McMillan (2011): the vertical factor nu/(2 pi sigz^2) exp(-nu Jz/sigz^2)
+    # needs nu to be normalised. Without it the guiding centres follow Sigma/nu, which
+    # empties the centre of the disk, instead of Sigma.
+    pref = (Om * Sigma * nv) / (2.0 * jnp.pi**2 * sigR_safe**2 * sigZ_safe**2 * kap_safe)
     eR   = jnp.exp(- kap_safe * JR / sigR_safe**2)
     eZ   = jnp.exp(- nv  * Jz / sigZ_safe**2)
     rot  = 0.5 * (1.0 + jnp.tanh(Jphi / L0_safe))
@@ -162,15 +165,22 @@ def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
         Rc = Rc_from_Lz(Phi_xyz, Lz, Rinit, *theta)
         scale_R = sigmaR_of_Rc(Rc, R0, params["RsigR"], params["sigmaR0_R0"]) ** 2 / kappa(Phi_xyz, Rc, *theta)
         scale_z = sigmaz_of_Rc(Rc, R0, params["RsigZ"], params["sigmaz0_R0"]) ** 2 / nu(Phi_xyz, Rc, *theta)
-        return scale_R, scale_z
+        # sigma(Rc)^2 overflows float32 for far-off parameters (R0 - Rc >~ 40 RsigR), and an
+        # infinite scale makes log_q NaN. Any finite scale is a valid proposal.
+        return jnp.minimum(scale_R, 1e8), jnp.minimum(scale_z, 1e8)
 
     if Lz_scale is None:
         # Match the mean Lz of the qDF's Lz marginal  int f dJ_R dJ_z = f(0, 0, Lz) * scale_R * scale_z
-        Lz_grid = jnp.linspace(0.0, 10.0 * Rd * vcirc(Phi_xyz, R0, *theta), 513)[1:]
+        vc0 = vcirc(Phi_xyz, R0, *theta)
+        Lz_grid = jnp.linspace(0.0, 10.0 * Rd * vc0, 513)[1:]
         f0 = jax.vmap(lambda L: f_disc_from_params(0.0, 0.0, L, Phi_xyz, theta, params))(Lz_grid)
         scale_R, scale_z = action_scales(Lz_grid)
         marginal = f0 * scale_R * scale_z
         Lz_scale = jnp.sum(marginal * Lz_grid) / jnp.sum(marginal) / Lz_shape
+        # A marginal that under- or overflows on the whole grid leaves 0/0. Fall back to an
+        # exponential disk in a flat rotation curve, whose mean Lz is 2 * Rd * vc.
+        Lz_scale = jnp.where(jnp.isfinite(Lz_scale) & (Lz_scale > 0.0),
+                             Lz_scale, 2.0 * Rd * vc0 / Lz_shape)
 
     def sample(key: jax.Array, n: int):
         k_L, k_R, k_z = jax.random.split(key, 3)

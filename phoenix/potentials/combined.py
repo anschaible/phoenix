@@ -1,6 +1,6 @@
 """
 The combined galaxy potential used throughout Phoenix: an NFW halo + a
-Miyamoto-Nagai disk + a Plummer bulge.
+Miyamoto-Nagai disk + an Isochrone bulge, the potential the surrogate was trained in.
 
 `total_potential_raw` takes the seven physical parameters positionally, which is
 the signature `compute_poisson_penalty` expects (potential_fn(x, y, z, *params)).
@@ -9,17 +9,17 @@ is needed (optimization pipeline, observables, ...) instead of being repeated.
 """
 from phoenix.potentials.potentials import (
     nfw_potential,
-    plummer_potential,
+    isochrone_potential,
     miyamoto_nagai_potential,
 )
 
 
 def total_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bulge, a_bulge):
-    """Combined NFW halo + Miyamoto-Nagai disk + Plummer bulge potential.
+    """Combined NFW halo + Miyamoto-Nagai disk + Isochrone bulge potential.
 
     Parameters are passed positionally (not via a dict) so this can be handed
     directly to routines that call ``potential_fn(x, y, z, *params)``.
     """
     return (nfw_potential(x, y, z, M_halo, a_halo) +
             miyamoto_nagai_potential(x, y, z, M_disk, a_disk, b_disk) +
-            plummer_potential(x, y, z, M_bulge, a_bulge))
+            isochrone_potential(x, y, z, M_bulge, a_bulge))

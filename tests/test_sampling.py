@@ -8,10 +8,13 @@ from phoenix.distribution_functions.sampling import (
     sample_df_potential,
     sample_df_importance,
     effective_sample_size,
+    exponential_proposal,
 )
 from phoenix.distribution_functions.disk import f_disc_from_params, qdf_proposal
+from phoenix.distribution_functions.spheroid import f_double_power_law, double_power_law_proposal
 from phoenix.potentials.potentials import nfw_potential, miyamoto_nagai_potential
 from jax import random, vmap
+from jax.scipy.special import betainc, betaln
 
 
 def _simple_df(jr, jz, lz, Phi_xyz, theta, params):
@@ -244,6 +247,21 @@ def test_sample_df_importance_needs_scales_or_proposal():
                              Phi_xyz=_flat_potential, theta=(), n_candidates=10)
 
 
+def test_exponential_proposal_reproduces_the_original_J_scales_draws():
+    """Results made with `J_scales` before the proposal was factored out must stay
+    reproducible: same key splitting, same draws, same log density."""
+    scales = (30.0, 6.0, 660.0)
+    key, n = random.PRNGKey(0), 1000
+    cand, log_q = exponential_proposal(scales)(key, n)
+    kr, kz, kphi = random.split(key, 3)
+    expected = jnp.stack([random.exponential(k, shape=(n,)) * s
+                          for k, s in zip((kr, kz, kphi), scales)], axis=1)
+    np.testing.assert_array_equal(np.asarray(cand), np.asarray(expected))
+    s = jnp.asarray(scales)
+    np.testing.assert_allclose(np.asarray(log_q),
+                               np.asarray(jnp.sum(-expected / s - jnp.log(s), axis=1)), rtol=1e-6)
+
+
 def test_sample_df_importance_custom_proposal_is_unbiased():
     """A custom proposal is used as given (it overrides J_scales) and the weighted mean
     of J_r recovers the analytic value, as for the built-in exponential proposal."""
@@ -312,5 +330,80 @@ def test_qdf_proposal_gradient_matches_finite_difference():
 
     grad = float(jax.grad(mean_Lz)(3.0))
     fd = float((mean_Lz(3.05) - mean_Lz(2.95)) / 0.1)
+    assert np.isfinite(grad)
+    assert np.isclose(grad, fd, rtol=1e-2), (grad, fd)
+
+
+# ==============================================================================
+# spheroid.double_power_law_proposal
+# ==============================================================================
+def _spheroid_df(jr, jz, jphi, Phi_xyz, theta, params):
+    return f_double_power_law(jr, jz, jphi, params)
+
+
+# Parameters of notebooks/distribution_function_bulge.ipynb
+DPL_PARAMS = dict(N0_spheroid=1e10, J0_spheroid=100.0, Gamma_spheroid=1.5,
+                  Beta_spheroid=4.5, eta_spheroid=1.0)
+
+
+@pytest.mark.parametrize("update", [
+    {},
+    dict(Gamma_spheroid=0.5, Beta_spheroid=6.0, eta_spheroid=2.0),
+    dict(Gamma_spheroid=2.5, Beta_spheroid=3.5, eta_spheroid=0.5),
+])
+def test_double_power_law_proposal_is_exactly_proportional_to_the_df(update):
+    """f/q must equal the DF's total mass in the octant J_phi >= 0 for every candidate,
+    N0 B(a, b) / (2 eta (2 pi)^3) with a = (3 - Gamma)/eta and b = (Beta - 3)/eta, so
+    every candidate gets the same weight."""
+    p = dict(DPL_PARAMS, **update)
+    cand, log_q = double_power_law_proposal(p)(random.PRNGKey(0), 20_000)
+    assert np.all(np.asarray(cand) >= 0.0)
+    f = f_double_power_law(cand[:, 0], cand[:, 1], cand[:, 2], p)
+    eta = p["eta_spheroid"]
+    a, b = (3.0 - p["Gamma_spheroid"]) / eta, (p["Beta_spheroid"] - 3.0) / eta
+    mass = p["N0_spheroid"] * float(jnp.exp(betaln(a, b))) / (2.0 * eta * (2.0 * np.pi) ** 3)
+    np.testing.assert_allclose(np.asarray(f / jnp.exp(log_q)), mass, rtol=1e-4)
+
+
+def test_double_power_law_proposal_samples_its_own_density():
+    """The draws must follow the density that log_q describes: (Jtot/J0)^eta is beta-prime,
+    so P(Jtot < J0) = I_{1/2}(a, b), and the flat Dirichlet gives J_R / Jtot ~ Beta(1, 2)."""
+    p = dict(DPL_PARAMS, Gamma_spheroid=0.5, Beta_spheroid=6.0, eta_spheroid=2.0)
+    n = 100_000
+    cand, _ = double_power_law_proposal(p)(random.PRNGKey(1), n)
+    Jtot = np.asarray(cand.sum(axis=1))
+    a, b = 2.5 / 2.0, 3.0 / 2.0
+    tol = 4.0 / np.sqrt(n)
+    assert abs(np.mean(Jtot < p["J0_spheroid"]) - float(betainc(a, b, 0.5))) < tol
+    assert abs(np.mean(np.asarray(cand[:, 0]) / Jtot < 0.5) - 0.75) < tol
+
+
+def test_double_power_law_proposal_falls_back_without_finite_mass():
+    """For Beta <= 3 (e.g. a fit started outside the bounds) there is no beta-prime law;
+    the exponential fallback must still give finite candidates and usable weights."""
+    p = dict(N0_spheroid=1e9, J0_spheroid=10.0, Gamma_spheroid=0.15,
+             Beta_spheroid=0.45, eta_spheroid=0.1)
+    proposal = double_power_law_proposal(p)
+    cand, log_q = proposal(random.PRNGKey(2), 5_000)
+    assert np.all(np.isfinite(np.asarray(cand))) and np.all(np.isfinite(np.asarray(log_q)))
+    _, w = sample_df_importance(df=_spheroid_df, key=random.PRNGKey(2), params=p,
+                                Phi_xyz=None, theta=(), n_candidates=5_000, proposal=proposal)
+    assert np.all(np.isfinite(np.asarray(w))) and float(jnp.sum(w)) > 0.0
+
+
+def test_double_power_law_proposal_gradient_matches_finite_difference():
+    """The proposal is held fixed, so the gradient of a weighted moment flows through
+    the DF only and must match a finite difference."""
+    proposal = double_power_law_proposal(DPL_PARAMS)
+
+    def mean_capped_Jtot(beta):
+        p = dict(DPL_PARAMS, Beta_spheroid=beta)
+        cand, w = sample_df_importance(df=_spheroid_df, key=random.PRNGKey(5), params=p,
+                                       Phi_xyz=None, theta=(), n_candidates=50_000,
+                                       proposal=proposal)
+        return jnp.sum(w * jnp.minimum(cand.sum(axis=1), 1500.0)) / jnp.sum(w)
+
+    grad = float(jax.grad(mean_capped_Jtot)(4.5))
+    fd = float((mean_capped_Jtot(4.55) - mean_capped_Jtot(4.45)) / 0.1)
     assert np.isfinite(grad)
     assert np.isclose(grad, fd, rtol=1e-2), (grad, fd)

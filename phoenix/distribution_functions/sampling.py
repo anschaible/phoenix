@@ -117,6 +117,44 @@ def sample_df_potential(
     # Return the un-altered candidates and their corresponding weights
     return candidates, soft_weights
 
+def exponential_proposal(J_scales: Tuple[float, float, float]) -> Callable:
+    """
+    Independent exponentials in (J_r, J_z, J_phi) with means `J_scales`: the proposal
+    `sample_df_importance` uses when it is given `J_scales`.
+
+    The candidates are drawn as `scale * Exp(1)`, so for a fixed key they only rescale
+    when the scales change. That keeps a fit's objective smooth when the proposal is
+    rebuilt from the current parameters at every step.
+
+    Parameters
+    ----------
+    J_scales : tuple
+        Proposal means for (J_r, J_z, J_phi), in the same units as the actions.
+        Floored at 1e-6 and wrapped in stop_gradient.
+
+    Returns
+    -------
+    proposal : Callable
+        Function (key, n) -> (candidates (n, 3), log_q (n,)).
+    """
+    s_r, s_z, s_phi = (jax.lax.stop_gradient(jnp.maximum(jnp.asarray(s), 1e-6))
+                       for s in J_scales)
+
+    def sample(key: jax.Array, n: int):
+        kr, kz, kphi = random.split(key, 3)
+        Jr = random.exponential(kr, shape=(n,)) * s_r
+        Jz = random.exponential(kz, shape=(n,)) * s_z
+        Jphi = random.exponential(kphi, shape=(n,)) * s_phi
+        # log q in logs, so the ratio f/q stays finite when the DF spans many orders
+        # of magnitude
+        log_q = (-Jr / s_r - jnp.log(s_r)
+                 - Jz / s_z - jnp.log(s_z)
+                 - Jphi / s_phi - jnp.log(s_phi))
+        return jnp.stack([Jr, Jz, Jphi], axis=1), log_q
+
+    return sample
+
+
 def sample_df_importance(
     df: Callable,
     key: jax.Array,
@@ -153,9 +191,9 @@ def sample_df_importance(
     and weighting by `w_i = f(J_i) / q(J_i)` estimates the same integrals without
     bias, with no temperature, and differentiably.
 
-    The proposal is exponential in each action with mean `J_scales[k]`, drawn as
-    `scale * Exp(1)` so it is reparameterized: gradients flow through `J_scales`
-    (which the caller derives from the DF parameters) as well as through `f`.
+    With `J_scales` the proposal is exponential in each action with mean
+    `J_scales[k]` (`exponential_proposal`). Like any proposal it sits under
+    stop_gradient, so gradients flow through `f` only (see below).
     Matching the proposal to the DF's own scales is what makes this efficient --
     with a uniform proposal over the default box the effective sample size is
     ~55 of 40000 candidates, while an exponential proposal at 0.5*J0 gives ~6000.
@@ -164,9 +202,14 @@ def sample_df_importance(
     disk, `disk.qdf_proposal` draws L_z first and then J_R, J_z from exponentials
     with the epicyclic scales at the guiding radius R_c(L_z), so most of the DF
     cancels in f/q: for the example disk in notebooks/distribution_function_disk.ipynb
-    it reaches an effective sample size of ~95% of the candidates, against 0.3-3%
-    (depending on the seed) for the independent exponential proposal with the
-    J_scales that `observables.sample_and_map_particles` uses for the disk.
+    it reaches an effective sample size of 80-95% of the candidates, against a few
+    per cent to ~15% (depending on the seed and N, as the weights have infinite
+    variance) for independent exponentials with the fixed scales sigma^2/frequency at
+    R0. `observables.sample_and_map_particles` uses it for the disk. For the double
+    power law, `spheroid.double_power_law_proposal` is exactly proportional to the DF,
+    so all weights are equal; the pipeline uses it for the bulge. Its tail candidates
+    move strongly with Beta and Gamma, so it must not be rebuilt from the current
+    parameters at every step of a fit; the fit functions hold the proposals fixed.
 
     Parameters
     ----------
@@ -210,28 +253,13 @@ def sample_df_importance(
     # 16 parameters at their initial values while the 5 bulge parameters (whose
     # proposal scale depends only on J0_spheroid) kept moving. stop_gradient removes
     # that failure mode without biasing the estimator.
-    if proposal is not None:
-        candidates, log_q = proposal(key, n_candidates)
-        candidates = jax.lax.stop_gradient(candidates)
-        log_q = jax.lax.stop_gradient(log_q)
-    elif J_scales is not None:
-        s_r, s_z, s_phi = (jax.lax.stop_gradient(jnp.maximum(jnp.asarray(s), 1e-6))
-                           for s in J_scales)
-
-        kr, kz, kphi = random.split(key, 3)
-        # Reparameterized draws: scale * Exp(1) keeps d/d(scale) available to autodiff.
-        Jr = random.exponential(kr, shape=(n_candidates,)) * s_r
-        Jz = random.exponential(kz, shape=(n_candidates,)) * s_z
-        Jphi = random.exponential(kphi, shape=(n_candidates,)) * s_phi
-        candidates = jnp.stack([Jr, Jz, Jphi], axis=1)
-
-        # log q of the (independent) exponential proposal, in logs so the ratio stays
-        # finite when the DF spans many orders of magnitude.
-        log_q = (-Jr / s_r - jnp.log(s_r)
-                 - Jz / s_z - jnp.log(s_z)
-                 - Jphi / s_phi - jnp.log(s_phi))
-    else:
-        raise ValueError("sample_df_importance needs either J_scales or a proposal.")
+    if proposal is None:
+        if J_scales is None:
+            raise ValueError("sample_df_importance needs either J_scales or a proposal.")
+        proposal = exponential_proposal(J_scales)
+    candidates, log_q = proposal(key, n_candidates)
+    candidates = jax.lax.stop_gradient(candidates)
+    log_q = jax.lax.stop_gradient(log_q)
 
     f_vals = vmap(lambda c: df(c[0], c[1], c[2], Phi_xyz, theta, params))(candidates)
 

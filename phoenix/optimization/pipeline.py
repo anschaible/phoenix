@@ -21,7 +21,7 @@ from phoenix.optimization.observables import (
     apply_mass_to_light,
 )
 from phoenix.optimization.poisson_penalty import compute_poisson_penalty
-from phoenix.potentials.potentials import nfw_potential, plummer_potential, miyamoto_nagai_potential
+from phoenix.potentials.potentials import nfw_potential, isochrone_potential, miyamoto_nagai_potential
 
 
 # ==============================================================================
@@ -31,10 +31,14 @@ from phoenix.potentials.potentials import nfw_potential, plummer_potential, miya
 def total_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bulge, a_bulge):
     """Same combined potential used everywhere else, but with parameters passed
     positionally instead of via a dict closure — this is the signature
-    `compute_poisson_penalty` expects (potential_fn(x, y, z, *params))."""
+    `compute_poisson_penalty` expects (potential_fn(x, y, z, *params)).
+
+    NFW halo + Miyamoto-Nagai disk + Isochrone bulge: the potential the surrogate
+    was trained in, and the one `observables.sample_and_map_particles` evaluates the
+    DFs in."""
     return (nfw_potential(x, y, z, M_halo, a_halo) +
             miyamoto_nagai_potential(x, y, z, M_disk, a_disk, b_disk) +
-            plummer_potential(x, y, z, M_bulge, a_bulge))
+            isochrone_potential(x, y, z, M_bulge, a_bulge))
 
 def baryonic_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bulge, a_bulge):
     """The disk + bulge (baryonic) part of the combined potential only, with the same
@@ -52,7 +56,7 @@ def baryonic_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bu
     `M_halo` and `a_halo` are accepted but unused, to keep the signature identical.
     """
     return (miyamoto_nagai_potential(x, y, z, M_disk, a_disk, b_disk) +
-            plummer_potential(x, y, z, M_bulge, a_bulge))
+            isochrone_potential(x, y, z, M_bulge, a_bulge))
 
 
 def pot_params_to_tuple(pot_params: dict) -> tuple:
@@ -138,7 +142,8 @@ def make_observation(
     prng_seed: int = 0,
     inclination_deg: float = 90.0,
     ml_ratios=None,
-    sampler: str = "soft",
+    sampler: str = "importance",
+    proposal_params: tuple = None,
 ) -> dict:
     """
     Generates a pristine synthetic 'observed' galaxy from a ground-truth parameter set.
@@ -164,14 +169,22 @@ def make_observation(
             real integral-field survey delivers. The same `ml_ratios` must then be
             passed to `make_loss_fn`/`fit`, or the model and the data are not
             measuring the same thing. See `observables.apply_mass_to_light`.
-        sampler (str, optional): 'soft' (default, the original behaviour) or
-            'importance'; see `observables.sample_and_map_particles`. This MUST match
+        sampler (str, optional): 'importance' (default) or 'soft' (the original
+            behaviour); see `observables.sample_and_map_particles`. This MUST match
             the sampler the subsequent `fit`/`make_loss_fn` uses. The two draw
             genuinely different populations from the same DF -- under 'soft' the DF
             parameters barely reach the tracers at all -- so a mock built with one and
             fitted with the other has a mismatch at the true parameters that no
             parameter choice can remove.
-        
+        proposal_params (tuple, optional): `(pot_params, disk_df_params,
+            bulge_df_params)` to build the importance proposals from; see
+            `observables.sample_and_map_particles`. `None` (default) uses the true
+            parameters. For a noise-free twin experiment that tests the optimizer, pass
+            the parameters `fit` builds its proposals from (the start, with
+            `proposal_refresh=None`) together with the fit's `prng_seed` and tracer
+            numbers: model and mock then share every candidate action, so the data
+            terms vanish at the truth and nowhere else.
+
     Returns:
         dict: JAX arrays containing the pristine mock observation maps ('mass', 'v_rot', 'sigma').
             'mass' holds surface luminosity when `ml_ratios` is given.
@@ -190,8 +203,9 @@ def make_observation(
         inclination_deg=inclination_deg,
         ml_ratios=ml_ratios,
         sampler=sampler,
+        proposal_params=proposal_params,
     )
-    
+
     # Return as explicitly cast JAX arrays
     return {k: jnp.asarray(v) for k, v in maps.items()}
 
@@ -311,7 +325,7 @@ def make_loss_fn(
     poisson_kwargs: dict = None,
     spheroid_corotation: float = 0.5,
     inclination_deg: float = 90.0,
-    sampler: str = "soft",
+    sampler: str = "importance",
     obs_bandwidth: float = None,
     reg_weight: float = 0.0,
     reg_center_log: dict = None,
@@ -348,8 +362,8 @@ def make_loss_fn(
             model is projected before binning. 90 (default) is edge-on. Note that in a
             kinematic-only fit this is close to degenerate with the total mass, since
             v_los scales as sin(i); see `observables.project_to_sky`.
-        sampler (str, optional): 'soft' (default, original behaviour) or
-            'importance'. With 'soft' the DF parameters barely reach the sampled
+        sampler (str, optional): 'importance' (default) or 'soft' (original
+            behaviour). With 'soft' the DF parameters barely reach the sampled
             tracers, so a fit can only adjust the potential; see
             `observables.sample_and_map_particles`.
         obs_bandwidth (float, optional): The KDE bandwidth `obs_maps` was binned
@@ -379,7 +393,12 @@ def make_loss_fn(
             disk against bulge.
 
     Returns:
-        Callable: A function `loss_fn(params_log, soft_bin_h)` returning `(loss, aux_dict)`.
+        Callable: A function `loss_fn(params_log, soft_bin_h=None, proposal_log=None)`
+            returning `(loss, aux_dict)`. `proposal_log` is the log-parameter pytree the
+            importance proposals are built from; `None` builds them from `params_log`.
+            The gradient never flows through it. With a fixed `proposal_log` the loss is
+            a fixed function of `params_log` whose exact derivative is the gradient,
+            which is what `fit(proposal_refresh=None)` uses.
     """
     poisson_kwargs = poisson_kwargs or {}
     w_mass, w_vrot, w_sigma, w_poisson = loss_weights
@@ -401,14 +420,16 @@ def make_loss_fn(
     if extra_mask is not None:
         data_mask = data_mask & jnp.logical_not(jnp.asarray(extra_mask))
 
-    def loss_fn(params_log, soft_bin_h=None):
+    def loss_fn(params_log, soft_bin_h=None, proposal_log=None):
         pot_params, disk_df_params, bulge_df_params = log_to_params(params_log)
+        proposal_params = None if proposal_log is None else log_to_params(proposal_log)
 
         # Generate fully differentiable phase space population
         x, y, z, vx, vy, vz, w = sample_and_map_particles(
             mapper, pot_params, disk_df_params, bulge_df_params,
             N_disk=N_disk, N_bulge=N_bulge, prng_seed=prng_seed,
             spheroid_corotation=spheroid_corotation, sampler=sampler,
+            proposal_params=proposal_params,
         )
         
         # 1. Observational Data Fit
@@ -509,7 +530,7 @@ def fit(
     anneal_bandwidth: tuple = None,
     spheroid_corotation: float = 0.5,
     inclination_deg: float = 90.0,
-    sampler: str = "soft",
+    sampler: str = "importance",
     obs_bandwidth: float = None,
     frozen_params: tuple = (),
     reg_weight: float = 0.0,
@@ -521,9 +542,10 @@ def fit(
     extra_mask=None,
     ml_ratios=None,
     mass_floor: float = 1e-3,
+    proposal_refresh: int = None,
 ):
     """
-    Fits the gravitational potential and distribution function parameters to 
+    Fits the gravitational potential and distribution function parameters to
     observed maps using gradient descent (Adam optimizer).
 
     Optimization is performed entirely in log-space to ensure parameters remain 
@@ -609,6 +631,21 @@ def fit(
             then cuts at a different physical depth. Pass a floor scaled to the map
             (e.g. `1e-4 * obs_maps['mass'].max()`) whenever mass- and light-based fits
             are being compared, so both see the same footprint.
+        proposal_refresh (int or None, optional): How often the importance proposals are
+            rebuilt from the current parameters: never (`None`, the default: built once
+            from the initial parameters and kept for the whole run), every
+            `proposal_refresh` steps, or every step (1, the behaviour before the default
+            changed, kept only to reproduce old fits). The proposals
+            carry no gradient, so between rebuilds the objective is a fixed function of
+            the parameters and the gradient is its exact derivative. A rebuild changes
+            the Monte Carlo draw, which the gradient cannot see. Rebuilding at every
+            step therefore makes the descent follow a gradient that is not the
+            derivative of the objective it evaluates. In a 14-parameter twin experiment
+            (real surrogate, 8000 tracers per component, +-30% start) that stalled at
+            loss ~0.19 with several parameters 30-300% off, while `None` converged to
+            the Poisson floor and recovered the potential to ~1%. Rebuilding every few
+            hundred steps keeps the proposals matched to the DF on long fits from far
+            starts.
 
     Returns:
         dict: The final optimized parameters and full training history:
@@ -617,7 +654,9 @@ def fit(
             - 'bulge_df_params': Final bulge parameters.
             - 'history': Per-iteration telemetry (losses and parameter states).
     """
-    
+    if proposal_refresh is not None and proposal_refresh < 1:
+        raise ValueError("fit: proposal_refresh must be a positive int or None.")
+
     # Default the prior's anchor to the (physically motivated) initial guess.
     if reg_weight > 0 and reg_center_log is None:
         reg_center_log = params_to_log(init_pot_params, init_disk_df_params,
@@ -678,9 +717,10 @@ def fit(
 
     # 4. JIT-Compiled Optimizer Step
     @jax.jit
-    def step(params_log, opt_state, soft_bin_h):
-        # Forward pass & Gradients
-        (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(params_log, soft_bin_h)
+    def step(params_log, opt_state, soft_bin_h, proposal_log):
+        # Forward pass & Gradients (with respect to params_log only)
+        (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+            params_log, soft_bin_h, proposal_log)
 
         # Sanitize non-finite gradient entries. Partway through a run the
         # optimizer can reach a parameter region where the forward loss is still
@@ -732,12 +772,17 @@ def fit(
 
     nan_steps = 0
     nan_grads_total = 0
+    proposal_log = params_log
     for i in range(n_steps):
         # Fetch current bandwidth if annealing, otherwise pass None
         soft_bin_h = None if bandwidth_schedule is None else bandwidth_schedule[i]
-        
+        # Rebuild the importance proposals from the current parameters when due
+        if proposal_refresh is not None and i % proposal_refresh == 0:
+            proposal_log = params_log
+
         # Execute Step
-        params_log, opt_state, loss, aux, n_nan = step(params_log, opt_state, soft_bin_h)
+        params_log, opt_state, loss, aux, n_nan = step(params_log, opt_state, soft_bin_h,
+                                                       proposal_log)
         n_nan = int(n_nan)
         if n_nan:
             nan_steps += 1
@@ -804,7 +849,8 @@ def make_self_consistent_truth(
     param_bounds: dict = None,
     poisson_kwargs: dict = None,
     spheroid_corotation: float = 0.5,
-    sampler: str = "soft",
+    sampler: str = "importance",
+    proposal_refresh: int = None,
 ):
     """
     Adjusts selected parameters until the model is dynamically self-consistent, i.e.
@@ -846,13 +892,18 @@ def make_self_consistent_truth(
         param_bounds (dict, optional): Physical bounds pytree.
         poisson_kwargs (dict, optional): Passed to `compute_poisson_penalty`.
         spheroid_corotation (float, optional): Bulge rotation fraction.
-        sampler (str, optional): 'soft' (default) or 'importance'; see
+        sampler (str, optional): 'importance' (default) or 'soft'; see
             `observables.sample_and_map_particles`. Like `poisson_kwargs` and
             `prng_seed`, this must match what `make_observation` and `fit` use:
             self-consistency is a property of the sampled population, so solving for
             it under one sampler and then fitting under another leaves a residual at
             the "truth" and reintroduces exactly the bias this function exists to
             remove.
+        proposal_refresh (int or None, optional): How often the importance proposals are
+            rebuilt from the current parameters, as in `fit`: never (`None`, the default:
+            built from the starting parameters), which makes the penalty a fixed function
+            of the parameters that the solver can actually converge on, every
+            `proposal_refresh` steps, or every step (1, the old behaviour).
 
     Returns:
         dict: The self-consistent parameters plus diagnostics:
@@ -860,17 +911,20 @@ def make_self_consistent_truth(
             - 'penalty_initial', 'penalty_final': Poisson residual before and after.
             - 'history': per-iteration penalty values.
     """
+    if proposal_refresh is not None and proposal_refresh < 1:
+        raise ValueError("make_self_consistent_truth: proposal_refresh must be a positive "
+                         "int or None.")
     poisson_kwargs = poisson_kwargs or {}
 
     params_log = params_to_log(pot_params, disk_df_params, bulge_df_params)
     log_lo, log_hi = log_bounds_tree(params_log, param_bounds)
 
-    def penalty_fn(params_log):
+    def penalty_fn(params_log, proposal_log):
         pp, dd, bb = log_to_params(params_log)
         x, y, z, vx, vy, vz, w = sample_and_map_particles(
             mapper, pp, dd, bb, N_disk=N_disk, N_bulge=N_bulge,
             prng_seed=prng_seed, spheroid_corotation=spheroid_corotation,
-            sampler=sampler,
+            sampler=sampler, proposal_params=log_to_params(proposal_log),
         )
         return compute_poisson_penalty(
             x, y, z, w, baryonic_potential_raw, pot_params_to_tuple(pp),
@@ -884,8 +938,8 @@ def make_self_consistent_truth(
     opt_state = optimizer.init(params_log)
 
     @jax.jit
-    def step(params_log, opt_state):
-        penalty, grads = jax.value_and_grad(penalty_fn)(params_log)
+    def step(params_log, opt_state, proposal_log):
+        penalty, grads = jax.value_and_grad(penalty_fn)(params_log, proposal_log)
 
         # Same non-finite guard as in `fit` (see the comment there).
         grads = jax.tree_util.tree_map(
@@ -905,11 +959,19 @@ def make_self_consistent_truth(
         params_log = jax.tree_util.tree_map(jnp.clip, params_log, log_lo, log_hi)
         return params_log, opt_state, penalty
 
+    def refresh_due(i):
+        return proposal_refresh is not None and i % proposal_refresh == 0
+
     history = []
-    penalty_initial = float(penalty_fn(params_log))
-    for _ in range(n_steps):
-        params_log, opt_state, penalty = step(params_log, opt_state)
+    proposal_log = params_log
+    penalty_initial = float(penalty_fn(params_log, proposal_log))
+    for i in range(n_steps):
+        if refresh_due(i):
+            proposal_log = params_log
+        params_log, opt_state, penalty = step(params_log, opt_state, proposal_log)
         history.append(float(penalty))
+    if refresh_due(n_steps):
+        proposal_log = params_log
 
     final_pot, final_disk, final_bulge = log_to_params(params_log)
     return {
@@ -917,7 +979,7 @@ def make_self_consistent_truth(
         'disk_df_params': {k: float(v) for k, v in final_disk.items()},
         'bulge_df_params': {k: float(v) for k, v in final_bulge.items()},
         'penalty_initial': penalty_initial,
-        'penalty_final': float(penalty_fn(params_log)),
+        'penalty_final': float(penalty_fn(params_log, proposal_log)),
         'history': history,
     }
 
@@ -1024,7 +1086,7 @@ def fit_vi(
     mass_floor: float = 1e-3,
     spheroid_corotation: float = 0.5,
     inclination_deg: float = 90.0,
-    sampler: str = "soft",
+    sampler: str = "importance",
     ml_ratios=None,
     extra_mask=None,
     pixel_weights=None,
@@ -1052,6 +1114,7 @@ def fit_vi(
     param_bounds: dict = None,
     n_posterior_samples: int = 20_000,
     progress_every: int = None,
+    proposal_params: tuple = None,
 ):
     """
     Approximate the Bayesian posterior over the log-parameters with a Gaussian,
@@ -1109,9 +1172,12 @@ def fit_vi(
 
     Notes
     -----
-    The DF-sampling PRNG seed is fixed for the whole run (common random numbers), so
-    the likelihood is a smooth deterministic function of `u` -- required for
-    low-variance reparameterization gradients. Initialise at the point-estimate MAP
+    The DF-sampling PRNG seed is fixed for the whole run (common random numbers), and
+    the importance proposals are built once, from the initial parameters, so the
+    candidate actions do not change with `u`. Together they make the likelihood a
+    smooth deterministic function of `u` -- required for low-variance
+    reparameterization gradients. (Rebuilt from every draw `u`, the proposals would
+    change the Monte Carlo draw with `u`, which the gradient cannot see.) Initialise at the point-estimate MAP
     (and, if the fit used bandwidth annealing, pass `soft_bin_h` equal to the FINAL
     annealed bandwidth) so VI characterises the posterior around the solution the fit
     actually found; the preconditioner is measured there too.
@@ -1138,6 +1204,9 @@ def fit_vi(
             removes the residual MC jitter from the reported posterior. 0 disables it.
         n_posterior_samples (int, optional): Draws returned in `samples_log` /
             `samples`, for corner plots and derived quantities.
+        proposal_params (tuple, optional): `(pot_params, disk_df_params,
+            bulge_df_params)` to build the importance proposals from, held for the
+            whole run. Default: the initial parameters.
 
     Returns:
         dict with
@@ -1211,12 +1280,17 @@ def fit_vi(
     use_v = 'v_rot' in use_terms
     use_s = 'sigma' in use_terms
 
+    # Importance proposals fixed for the whole run (see Notes)
+    if proposal_params is None:
+        proposal_params = (init_pot_params, init_disk_df_params, init_bulge_df_params)
+
     def log_likelihood(params_log):
         pot_params, disk_df_params, bulge_df_params = log_to_params(params_log)
         x, y, z, vx, vy, vz, w = sample_and_map_particles(
             mapper, pot_params, disk_df_params, bulge_df_params,
             N_disk=N_disk, N_bulge=N_bulge, prng_seed=prng_seed,
             spheroid_corotation=spheroid_corotation, sampler=sampler,
+            proposal_params=proposal_params,
         )
         w_obs = apply_mass_to_light(w, N_disk, ml_ratios)
         x_sky, z_sky, v_los = project_to_sky(x, y, z, vx, vy, vz, inclination_deg)

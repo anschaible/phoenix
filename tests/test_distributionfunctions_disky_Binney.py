@@ -148,11 +148,11 @@ def test_df_analytic_harmonic(harmonic_params, disk_params):
     sigZ_expected  = disk_params['sigmaz0_R0'] * jnp.exp((R0 - Rc_expected)/disk_params['RsigZ'])
     
     # 3. Calculate EXPECTED DF
-    # prefactor = (Omega * Sigma) / (2 pi^2 sigR^2 sigZ^2 kappa)
+    # prefactor = (Omega * Sigma * nu) / (2 pi^2 sigR^2 sigZ^2 kappa)
     # rot = 0.5 * (1 + tanh(Jphi/L0))
     # exp terms = 1.0 (since Jr=Jz=0)
     
-    prefactor = (Om_expected * Sigma_expected) / (
+    prefactor = (Om_expected * Sigma_expected * nu_expected) / (
         2 * jnp.pi**2 * sigR_expected**2 * sigZ_expected**2 * kappa_expected
     )
     rot_factor = 0.5 * (1.0 + jnp.tanh(Jphi / disk_params['L0']))
@@ -169,6 +169,34 @@ def test_df_analytic_harmonic(harmonic_params, disk_params):
     # Check with reasonable tolerance
     # This verifies that Phoenix found the correct frequencies AND your DF combined them correctly
     assert jnp.isclose(calculated_val, expected_val, rtol=1e-4)
+
+@pytest.mark.parametrize("nu0", [1.0, 3.0])
+def test_df_guiding_centres_follow_Sigma(disk_params, nu0):
+    """
+    Integrated over J_R, J_z and the angles, the qDF must put its guiding centres on
+    the surface density Sigma(Rc) (times the tanh rotation factor), whatever the
+    vertical frequency:
+
+        (2 pi)^3 f(0, 0, Lz) (sigR^2 / kappa) (sigZ^2 / nu) dLz/dRc = 2 pi Rc Sigma(Rc) rot
+
+    This needs the nu(Rc) factor of Binney & McMillan (2011) in the prefactor;
+    without it the left side is Sigma / nu, which a nu0 != 1 harmonic potential exposes.
+    """
+    omega0 = 1.0
+    Rc = jnp.array([2.0, 4.0, 8.0])
+    Lz = omega0 * Rc**2
+    dLz_dRc = 2.0 * omega0 * Rc
+
+    f0 = jax.vmap(lambda L: f_disc_from_params(0.0, 0.0, L, harmonic_potential, (omega0, nu0), disk_params))(Lz)
+
+    R0 = disk_params['R0']
+    Sigma = disk_params['Sigma0'] * jnp.exp(-(Rc - R0) / disk_params['Rd'])
+    sigR = disk_params['sigmaR0_R0'] * jnp.exp((R0 - Rc) / disk_params['RsigR'])
+    sigZ = disk_params['sigmaz0_R0'] * jnp.exp((R0 - Rc) / disk_params['RsigZ'])
+    rot = 0.5 * (1.0 + jnp.tanh(Lz / disk_params['L0']))
+
+    dM_dRc = (2 * jnp.pi)**3 * f0 * sigR**2 / (2.0 * omega0) * sigZ**2 / nu0 * dLz_dRc
+    assert jnp.allclose(dM_dRc, 2 * jnp.pi * Rc * Sigma * rot, rtol=1e-3)
 
 def test_df_jit_compatible(harmonic_params, disk_params):
     """Ensure the function can be JIT compiled (crucial for performance)."""
