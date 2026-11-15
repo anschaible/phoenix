@@ -1,0 +1,17 @@
+{
+  "architecture": "legacy_mlp",
+  "hidden": 256,
+  "blocks": 4,
+  "norm_stats": "phoenix_norm_stats.npz",
+  "j_max": [1500.0, 1500.0, 5000.0],
+  "training_box": {
+    "M_halo": [5e11, 3e12],
+    "a_halo": [10.0, 40.0],
+    "M_disk": [3e9, 1.4e11],
+    "a_disk": [1.5, 6.0],
+    "b_disk": [0.2, 1.5],
+    "M_bulge": [2.5e8, 6e10],
+    "a_bulge": [0.5, 3.0]
+  },
+  "note": "First Phoenix network (2026-11-09), trained on torus-mapped orbits of 100 potentials. The training loss was inf (one corrupt torus with |x| ~ 1e21 kpc), and the network is ~0.5 kpc / ~15 km/s off Agama in the disk and worse in the bulge; it does not conserve L_z, energy or phase-space volume. Kept only until a symmetric_mlp network has been trained. The box is the rectangle around the training potentials, whose stellar masses were tied to M_halo; M_disk and M_bulge are not independent inside it."
+}

@@ -145,3 +145,6 @@ notebooks/geckos/plots/*
 phoenix/torus_mapping_agama/data_mapping/*
 notebooks/old/*
 notebooks/geckos/*
+# training data and runs of the surrogate (phoenix.surrogate.data / .train)
+data/surrogate/
+runs/

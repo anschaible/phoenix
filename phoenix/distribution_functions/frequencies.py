@@ -2,9 +2,7 @@ from typing import Callable
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from jaxtyping import Array, Float, jaxtyped
-from typing import Dict, Callable, Tuple
-import jax.numpy as jnp
+from jaxtyping import Array, Float
 
 #Following the Galactic dynamics book by Binney
 
@@ -210,7 +208,26 @@ def nu(Phi_xyz: Callable, R: ArrayLike, *theta: ArrayLike) -> Float[Array, "..."
     f = lambda r: _nu_scalar(Phi_xyz, r, *theta)
     return jax.vmap(f)(R) if R.ndim else f(R)
 
-# ---------- batched Newton solve for Rc(Lz) ----------
+# ---------- Newton solve for Rc(Lz) ----------
+def _Rc_scalar(Phi_xyz: Callable, Lz: Float[Array, ""], R_init: Float[Array, ""], *theta: Array) -> Float[Array, ""]:
+    """
+    Guiding center radius for one Lz (scalar core of `Rc_from_Lz`): 30 damped Newton steps on
+    R * vc(R) = Lz, starting from R_init.
+
+    The potential parameters `theta` are scalars here, so the function can be vmapped over
+    Lz and theta together when every point has its own potential.
+    """
+    R0 = jnp.clip(R_init, 1e-2)
+    g = jax.value_and_grad(lambda Rs: Rs * _vcirc_scalar(Phi_xyz, Rs, *theta) - Lz)
+
+    def body(_, R):
+        gR, dgR = g(R)
+        Rn = jnp.clip(R - gR / jnp.clip(dgR, 1e-12), 1e-3, 1e3 * jnp.maximum(1.0, R0))
+        return 0.7 * Rn + 0.3 * R
+
+    return jax.lax.fori_loop(0, 30, body, R0)
+
+
 def Rc_from_Lz(Phi_xyz: Callable, Lz: ArrayLike, R_init: ArrayLike, *theta: ArrayLike) -> Float[Array, "..."]:
     """
     The guiding center radius Rc corresponding to angular momentum Lz.
@@ -229,7 +246,7 @@ def Rc_from_Lz(Phi_xyz: Callable, Lz: ArrayLike, R_init: ArrayLike, *theta: Arra
     Returns
     -------
     Rc : float or array
-        Guiding center radius corresponding to Lz  
+        Guiding center radius corresponding to Lz
     """
     Lz = jnp.asarray(Lz); R_init = jnp.asarray(R_init)
     theta = tuple(jnp.asarray(t) for t in theta)
@@ -237,19 +254,7 @@ def Rc_from_Lz(Phi_xyz: Callable, Lz: ArrayLike, R_init: ArrayLike, *theta: Arra
     # Broadcast to common shape, then flatten to (N,) so vmap always sees axis 0
     shape = jnp.broadcast_shapes(Lz.shape, R_init.shape)
     Lz_b = jnp.broadcast_to(Lz, shape).ravel()
-    R0   = jnp.clip(jnp.broadcast_to(R_init, shape), 1e-2).ravel()  # (N,)
+    R_b = jnp.broadcast_to(R_init, shape).ravel()
 
-    # Scalar g and grad; vmap over vectors
-    def _g_scalar(Rs, Ls):
-        return Rs * _vcirc_scalar(Phi_xyz, Rs, *theta) - Ls
-
-    vg = jax.vmap(jax.value_and_grad(_g_scalar), in_axes=(0, 0))
-
-    def body(_, Rvec):
-        gR, dgR = vg(Rvec, Lz_b)                     # both (N,)
-        Rn = Rvec - gR / jnp.clip(dgR, 1e-12)
-        Rn = jnp.clip(Rn, 1e-3, 1e3 * jnp.maximum(1.0, R0))
-        return 0.7 * Rn + 0.3 * Rvec
-
-    R_sol = jax.lax.fori_loop(0, 30, body, R0)       # (N,)
+    R_sol = jax.vmap(lambda L, R: _Rc_scalar(Phi_xyz, L, R, *theta))(Lz_b, R_b)
     return R_sol.reshape(shape)                       # back to original broadcast shape
