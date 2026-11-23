@@ -35,7 +35,8 @@ def test_plummer_potential_vectorized():
 	a = 1.0
 	phi = plummer_potential(xs, ys, zs, M, a)
 	expected = -G * M / jnp.sqrt(a * a + xs ** 2 + ys ** 2 + zs ** 2)
-	np.testing.assert_allclose(np.asarray(phi), np.asarray(expected))
+	# float32 on both sides, rounded in a different order (G * M in float64 here): 1 ulp apart
+	np.testing.assert_allclose(np.asarray(phi), np.asarray(expected), rtol=1e-6)
 
 
 from phoenix.potentials.potentials import isochrone_potential

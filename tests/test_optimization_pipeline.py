@@ -21,6 +21,7 @@ from phoenix.optimization.pipeline import (
     DEFAULT_FROZEN_PARAMS,
     DEFAULT_PARAM_BOUNDS,
     resolve_param_bounds,
+    add_observational_noise,
     baryonic_potential_raw,
     data_fit_loss,
     fit,
@@ -31,6 +32,7 @@ from phoenix.optimization.pipeline import (
     make_loss_fn,
     make_observation,
     make_self_consistent_truth,
+    observational_errors,
     params_to_log,
     pot_params_to_tuple,
     total_potential_raw,
@@ -1052,6 +1054,44 @@ def test_error_maps_ignore_unobserved_pixels():
     np.testing.assert_allclose(float(out[1]), (10.0 / 5.0) ** 2, rtol=1e-6)
 
 
+def test_observational_errors_follow_photon_statistics():
+    """S/N = sn_peak sqrt(mass / max mass), and the errors of a flux, a mean and a dispersion
+    from (S/N)^2 draws of the line-of-sight velocity distribution."""
+    sigma = jnp.array([[100.0, 50.0], [80.0, 20.0]])
+    maps = {'mass': jnp.array([[100.0, 25.0], [4.0, 0.01]]), 'v_rot': jnp.zeros((2, 2)),
+            'sigma': sigma}
+    err = observational_errors(maps, sn_peak=40.0, sn_min=3.0)
+    sn = np.array([[40.0, 20.0], [8.0, 0.4]])
+    obs = sn >= 3.0
+    np.testing.assert_allclose(np.asarray(err['sn']), sn, rtol=1e-6)
+    np.testing.assert_array_equal(np.asarray(err['mask']), obs)
+    s = np.asarray(sigma)
+    np.testing.assert_allclose(np.asarray(err['mass'])[obs], 1.0 / (np.log(10.0) * sn[obs]), rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(err['v_rot'])[obs], s[obs] / sn[obs], rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(err['sigma'])[obs], s[obs] / (np.sqrt(2.0) * sn[obs]),
+                               rtol=1e-6)
+    for k in ('mass', 'v_rot', 'sigma'):
+        assert np.all(np.isinf(np.asarray(err[k])[~obs])), k
+
+
+def test_observational_noise_has_the_stated_errors():
+    """The noisy maps scatter about the noise-free ones by the error maps, so against them the
+    true model's data terms are mean chi^2 values of 1; the realisation follows the seed."""
+    shape = (200, 200)
+    maps = {'mass': jnp.full(shape, 1e8), 'v_rot': jnp.full(shape, 100.0),
+            'sigma': jnp.full(shape, 60.0), 'x_edges': jnp.arange(3.0)}
+    err = observational_errors(maps, sn_peak=20.0)
+    noisy = add_observational_noise(maps, err, seed=3)
+    assert np.all(np.asarray(noisy['mass']) > 0.0)
+    assert noisy['x_edges'] is maps['x_edges']
+    chi2 = data_fit_loss(maps, noisy, mass_floor=0.0, mask=err['mask'], error_maps=err)
+    for term in chi2:
+        assert abs(float(term) - 1.0) < 0.03, chi2      # 4e4 pixels: std of the mean is 0.007
+    again, other = add_observational_noise(maps, err, seed=3), add_observational_noise(maps, err, seed=4)
+    np.testing.assert_array_equal(np.asarray(again['v_rot']), np.asarray(noisy['v_rot']))
+    assert not np.allclose(np.asarray(other['v_rot']), np.asarray(noisy['v_rot']))
+
+
 def test_fit_freezes_the_non_identifiable_parameters_by_default(fake_mapper, all_params, obs_maps):
     pot, disk, bulge = all_params
     start = ({k: v * 1.2 for k, v in pot.items()}, {k: v * 1.2 for k, v in disk.items()},
@@ -1089,3 +1129,16 @@ def test_fits_are_bounded_to_the_surrogate_training_box(fake_mapper, all_params,
               loss_weights=(1.0, 1.0, 1.0, 0.0), **CFG)
     for k, (lo, hi) in box.items():
         assert lo * (1 - 1e-5) <= float(res['pot_params'][k]) <= hi * (1 + 1e-5), k
+
+
+def test_fit_vi_is_bounded_to_the_surrogate_training_box(fake_mapper, all_params, obs_maps):
+    """VI clips its draws to the same default bounds as `fit`: a start on the upper edge of
+    the training box is reported in `at_bound` for every potential parameter."""
+    pot, disk, bulge = all_params
+    box = {k: (0.9 * v, v) for k, v in pot.items()}
+    res = fit_vi(_BoxMapper(fake_mapper, box), obs_maps, pot, disk, bulge, N_disk=100,
+                 N_bulge=50, grid_size=8, prng_seed=5, n_steps=2, n_mc=1, precondition=False,
+                 n_posterior_samples=10)
+    at_bound = dict(zip(res['labels'], res['at_bound']))
+    assert all(at_bound[k] for k in pot)
+    assert not any(at_bound[k] for k in ('Rd', 'RsigR', 'J0_spheroid'))

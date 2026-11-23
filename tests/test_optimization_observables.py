@@ -154,14 +154,17 @@ def test_spheroid_corotation_flips_only_the_bulge_azimuthal_velocity(fake_mapper
 
 def test_spheroid_corotation_is_the_fraction_of_bulge_orbits_with_positive_jphi(fake_mapper, all_params):
     """The bulge candidates reach the surrogate with J_phi < 0 for a fraction 1 - corotation;
-    the disk candidates are all prograde."""
+    the disk candidates, whose senses of rotation come from the disk DF, do not depend on it."""
     pot, disk, bulge = all_params
     n_disk, n_bulge = 64, 4000
-    mapper = _RecordingMapper(fake_mapper)
-    sample_and_map_particles(mapper, pot, disk, bulge, N_disk=n_disk, N_bulge=n_bulge,
-                             prng_seed=2, spheroid_corotation=0.3)
-    assert np.all(mapper.actions[:n_disk, 2] >= 0.0)
-    assert abs(np.mean(mapper.actions[n_disk:, 2] > 0.0) - 0.3) < 0.03
+    actions = []
+    for corotation in (0.3, 0.9):
+        mapper = _RecordingMapper(fake_mapper)
+        sample_and_map_particles(mapper, pot, disk, bulge, N_disk=n_disk, N_bulge=n_bulge,
+                                 prng_seed=2, spheroid_corotation=corotation)
+        actions.append(mapper.actions)
+        assert abs(np.mean(mapper.actions[n_disk:, 2] > 0.0) - corotation) < 0.03
+    np.testing.assert_array_equal(actions[0][:n_disk], actions[1][:n_disk])
 
 
 def test_spheroid_corotation_half_gives_a_mix_of_both_signs(fake_mapper, all_params):

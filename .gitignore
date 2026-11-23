@@ -148,3 +148,4 @@ notebooks/geckos/*
 # training data and runs of the surrogate (phoenix.surrogate.data / .train)
 data/surrogate/
 runs/
+notebooks/output/*

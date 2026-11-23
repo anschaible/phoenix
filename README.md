@@ -53,8 +53,14 @@ result = fit(mapper, obs, start, disk, bulge, N_disk=8_000, N_bulge=8_000, grid_
 print(result["pot_params"])
 ```
 
+For real data pass the per-pixel errors of the maps (`fit(..., error_maps=...)`, the first map in
+dex, the kinematics in km/s), so the data terms are chi^2 values rather than residuals scaled by
+fixed reference values; `pipeline.observational_errors` and `pipeline.add_observational_noise`
+give photon-noise errors and noisy realisations for mock observations.
+
 `notebooks/optimization_toy_example.ipynb` walks through a complete twin experiment:
-a self-consistent galaxy, its mock observation, gradient checks and fits.
+a self-consistent galaxy, its likelihood, gradient checks, a noise-free twin fit, and an
+ensemble of fits to noisy mocks compared with the errors the likelihood predicts.
 
 ## The surrogate
 
@@ -94,7 +100,7 @@ The potentials of the training set are drawn log-uniformly in a box
 
 ## Model conventions
 
-- Units: kpc, km/s, Msun; G = 4.300917e-6 kpc (km/s)^2 / Msun, as in Agama.
+- Units: kpc, km/s, Msun; G = 4.30091727e-6 kpc (km/s)^2 / Msun, as in Agama.
 - `M_halo` is the NFW mass parameter 4 pi rho_s a^3 (Agama's convention), not a virial mass:
   M_200 = M_halo [ln(1 + c) - c / (1 + c)].
 - The tracer weights are normalised to M_disk and M_bulge, so the DF amplitudes `Sigma0` and

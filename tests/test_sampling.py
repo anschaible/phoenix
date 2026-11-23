@@ -10,7 +10,10 @@ from phoenix.distribution_functions.sampling import (
     effective_sample_size,
     exponential_proposal,
 )
-from phoenix.distribution_functions.disk import f_disc_from_params, qdf_proposal
+from phoenix.distribution_functions.disk import (
+    f_disc_from_params, qdf_proposal, sigmaR_of_Rc, sigmaz_of_Rc,
+)
+from phoenix.distribution_functions.frequencies import Rc_from_Lz, kappa, nu
 from phoenix.distribution_functions.spheroid import f_double_power_law, double_power_law_proposal
 from phoenix.potentials.potentials import nfw_potential, miyamoto_nagai_potential
 from jax import random, vmap
@@ -307,13 +310,45 @@ def test_qdf_proposal_is_efficient_and_consistent():
         proposal = qdf_proposal(_disk_potential, (), QDF_PARAMS, Lz_shape=shape)
         cand, log_q = proposal(random.PRNGKey(3), n)
         assert np.all(np.isfinite(np.asarray(log_q)))
-        assert np.all(np.asarray(cand) > 0.0)
+        assert np.all(np.asarray(cand[:, :2]) > 0.0)
         cand, w = sample_df_importance(
             df=f_disc_from_params, key=random.PRNGKey(3), params=QDF_PARAMS,
             Phi_xyz=_disk_potential, theta=(), n_candidates=n, proposal=proposal)
         assert float(effective_sample_size(w)) / n > 0.5
         means.append(float(jnp.sum(w * cand[:, 2]) / jnp.sum(w)))
     assert np.isclose(means[0], means[1], rtol=0.02), means
+
+
+def test_qdf_proposal_samples_the_retrograde_orbits():
+    """The qDF gives orbits with J_phi < 0 the weight (1 - tanh(|J_phi| / L0)) / 2. With a
+    large L0 they hold a few per cent of the disk mass, and the importance-sampled share must
+    match a quadrature of the qDF's L_z marginal f(0, 0, L_z) sigma_R^2 / kappa sigma_z^2 / nu.
+    A proposal without retrograde orbits gives 0."""
+    p = dict(QDF_PARAMS, L0=200.0)
+
+    def lz_marginal(L):
+        Rc = Rc_from_Lz(_disk_potential, jnp.abs(L), p["Rinit_for_Rc"])
+        sR = sigmaR_of_Rc(Rc, p["R0"], p["RsigR"], p["sigmaR0_R0"])
+        sZ = sigmaz_of_Rc(Rc, p["R0"], p["RsigZ"], p["sigmaz0_R0"])
+        return (f_disc_from_params(0.0, 0.0, L, _disk_potential, (), p)
+                * sR**2 / kappa(_disk_potential, Rc) * sZ**2 / nu(_disk_potential, Rc))
+
+    L = jnp.logspace(-3, 4.5, 4000)
+    pro, ret = (np.asarray(vmap(lz_marginal)(s * L)) for s in (1.0, -1.0))
+    L = np.asarray(L)
+    expected = np.trapezoid(ret, L) / (np.trapezoid(ret, L) + np.trapezoid(pro, L))
+    assert 0.01 < expected < 0.1, expected
+
+    n = 100_000
+    cand, w = sample_df_importance(
+        df=f_disc_from_params, key=random.PRNGKey(6), params=p, Phi_xyz=_disk_potential,
+        theta=(), n_candidates=n, proposal=qdf_proposal(_disk_potential, (), p))
+    retro = np.asarray(cand[:, 2] < 0.0)
+    got = float(jnp.sum(jnp.where(retro, w, 0.0)) / jnp.sum(w))
+    assert retro.sum() > 1000
+    assert abs(got / expected - 1.0) < 0.1, (got, expected)
+    # the rotation factor cancels in f/q: retrograde candidates are not down-weighted
+    assert float(effective_sample_size(w)) / n > 0.5
 
 
 def test_qdf_proposal_gradient_matches_finite_difference():

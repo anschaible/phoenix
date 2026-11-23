@@ -79,7 +79,8 @@ DEFAULT_PARAM_BOUNDS = {
 #   DF amplitudes cancel exactly;
 # - R0: it only enters as sigmaR0_R0 * exp(R0 / RsigR), sigmaz0_R0 * exp(R0 / RsigZ) and
 #   Sigma0 * exp(R0 / Rd), so it is exactly degenerate with the dispersion amplitudes;
-# - L0: it only suppresses retrograde disk orbits, which the disk proposal never draws;
+# - L0: it only sets the share of retrograde disk orbits, which live at |J_phi| <~ L0 in the
+#   very centre (0.09% of the toy galaxy's disk mass at L0 = 10), so the maps barely see it;
 # - Rinit_for_Rc: the starting radius of the R_c(L_z) Newton solve, not a physical parameter.
 DEFAULT_FROZEN_PARAMS = ('R0', 'Sigma0', 'N0_spheroid', 'L0', 'Rinit_for_Rc')
 
@@ -194,6 +195,68 @@ def make_observation(
 
     # Return as explicitly cast JAX arrays
     return {k: jnp.asarray(v) for k, v in maps.items()}
+
+
+def observational_errors(maps: dict, sn_peak: float = 50.0, sn_min: float = 3.0) -> dict:
+    """
+    Per-pixel 1-sigma errors of an integral-field observation of `maps`, from photon statistics.
+
+    The signal-to-noise of a pixel grows with the square root of its flux,
+    S/N = sn_peak * sqrt(mass / max(mass)), and each detected photon is one draw from the
+    pixel's line-of-sight velocity distribution. The errors are those of a flux, a mean and a
+    dispersion estimated from (S/N)^2 such draws:
+
+        mass  : 1 / (ln 10 * S/N)             dex
+        v_rot : sigma / (S/N)                 km/s
+        sigma : sigma / (sqrt(2) * S/N)       km/s
+
+    with sigma the pixel's line-of-sight dispersion. Pass the maps the errors are meant for
+    (the first map is surface brightness when they are light-weighted).
+
+    Args:
+        maps (dict): Noise-free maps ('mass', 'v_rot', 'sigma'), as `make_observation` returns.
+        sn_peak (float): S/N of the brightest pixel.
+        sn_min (float): Pixels below this S/N are not observed.
+
+    Returns:
+        dict: 'mass' (dex), 'v_rot', 'sigma' (km/s) error maps, the 'sn' map and the boolean
+        'mask' of observed pixels (S/N >= sn_min). Pass the first three as `error_maps` and
+        `~mask` as `extra_mask` to `make_loss_fn` / `fit`; the data terms are then mean chi^2
+        values over the observed pixels.
+    """
+    mass = jnp.asarray(maps['mass'])
+    sigma = jnp.asarray(maps['sigma'])
+    sn = sn_peak * jnp.sqrt(jnp.maximum(mass, 0.0) / jnp.max(mass))
+    observed = sn >= sn_min
+    sn_safe = jnp.where(observed, sn, 1.0)
+    return {
+        'mass': jnp.where(observed, 1.0 / (jnp.log(10.0) * sn_safe), jnp.inf),
+        'v_rot': jnp.where(observed, sigma / sn_safe, jnp.inf),
+        'sigma': jnp.where(observed, sigma / (jnp.sqrt(2.0) * sn_safe), jnp.inf),
+        'sn': sn,
+        'mask': observed,
+    }
+
+
+def add_observational_noise(maps: dict, errors: dict, seed: int = 0) -> dict:
+    """
+    A noisy realisation of `maps` with the errors of `observational_errors`.
+
+    The first map gets log-normal noise of `errors['mass']` dex (so it stays positive), v_rot
+    and sigma Gaussian noise of `errors['v_rot']` and `errors['sigma']` km/s. Unobserved pixels
+    (infinite error) keep their noise-free values; they never enter the loss.
+
+    Returns:
+        dict: The noisy maps, with every other key of `maps` (e.g. the grid edges) passed through.
+    """
+    k_m, k_v, k_s = jax.random.split(jax.random.PRNGKey(seed), 3)
+    out = dict(maps)
+    for key, k in (('mass', k_m), ('v_rot', k_v), ('sigma', k_s)):
+        err = jnp.asarray(errors[key])
+        eps = jax.random.normal(k, jnp.shape(err)) * jnp.where(jnp.isfinite(err), err, 0.0)
+        out[key] = (jnp.asarray(maps[key]) * 10.0 ** eps if key == 'mass'
+                    else jnp.asarray(maps[key]) + eps)
+    return out
 
 
 # ==============================================================================
@@ -596,7 +659,8 @@ def fit(
             the parameters the observables cannot constrain: because the tracer weights
             are renormalized (`w / sum(w) * M_disk`), the DF amplitudes `Sigma0` and
             `N0_spheroid` cancel exactly; `R0` is exactly degenerate with the dispersion
-            amplitudes; `L0` and `Rinit_for_Rc` have zero gradient for these maps.
+            amplitudes; `L0` only sets the share of retrograde orbits at the very centre,
+            which the maps barely see; `Rinit_for_Rc` is the start of a root solve.
             Fitting them only lets them drift to their bounds and inflates any
             parameter-recovery metric. Pass () to fit every parameter.
         reg_weight (float, optional): Weight of a Tikhonov (ridge) prior in log-space,
@@ -1215,6 +1279,10 @@ def fit_vi(
             removes the residual MC jitter from the reported posterior. 0 disables it.
         n_posterior_samples (int, optional): Draws returned in `samples_log` /
             `samples`, for corner plots and derived quantities.
+        param_bounds (dict, optional): Pytree of (min, max) physical bounds; every draw is
+            clipped to them before the model is evaluated. Default as in `fit`:
+            `DEFAULT_PARAM_BOUNDS` with the potential bounded to the surrogate's training box
+            (`resolve_param_bounds`), outside of which the network extrapolates.
         proposal_params (tuple, optional): `(pot_params, disk_df_params,
             bulge_df_params)` to build the importance proposals from, held for the
             whole run. Default: the initial parameters.
@@ -1263,12 +1331,9 @@ def fit_vi(
         """Insert the free coordinates back into the full parameter vector."""
         return base_vec.at[free_idx_j].set(u_free)
 
-    if param_bounds is not None:
-        log_lo_tree, log_hi_tree = log_bounds_tree(mu0_tree, param_bounds)
-        log_lo_vec, _ = ravel_pytree(log_lo_tree)
-        log_hi_vec, _ = ravel_pytree(log_hi_tree)
-    else:
-        log_lo_vec = log_hi_vec = None
+    log_lo_tree, log_hi_tree = log_bounds_tree(mu0_tree, resolve_param_bounds(mapper, param_bounds))
+    log_lo_vec, _ = ravel_pytree(log_lo_tree)
+    log_hi_vec, _ = ravel_pytree(log_hi_tree)
 
     prior_center = (mu0_vec if prior_center_log is None
                     else ravel_pytree(prior_center_log)[0])[free_idx_j]
@@ -1333,22 +1398,20 @@ def fit_vi(
         u_full = _scatter(u_free)
         # Clip to the physical range before evaluating the model: a wide variational
         # draw can otherwise push a parameter into a regime where the surrogate or the
-        # sampler returns non-finite values and the ELBO goes NaN. This makes the
-        # posterior a truncated Gaussian on the physical support.
-        if log_lo_vec is not None:
-            u_full = jnp.clip(u_full, log_lo_vec, log_hi_vec)
+        # sampler returns non-finite values and the ELBO goes NaN, or out of the box the
+        # surrogate was trained on. This makes the posterior a truncated Gaussian on the
+        # physical support.
+        u_full = jnp.clip(u_full, log_lo_vec, log_hi_vec)
         log_prior = -0.5 * jnp.sum(((u_full[free_idx_j] - prior_center) / prior_log_std) ** 2)
         return log_likelihood(unravel(u_full)) + log_prior
 
     # --------------------------------------------------------------------------
     # 3. Preconditioner: per-parameter posterior scale from the local curvature
     # --------------------------------------------------------------------------
-    at_bound = np.zeros(D, dtype=bool)
-    if log_lo_vec is not None:
-        u0_np = np.asarray(u0_free)
-        lo_np = np.asarray(log_lo_vec)[free_idx]
-        hi_np = np.asarray(log_hi_vec)[free_idx]
-        at_bound = (u0_np - lo_np < precond_delta) | (hi_np - u0_np < precond_delta)
+    u0_np = np.asarray(u0_free)
+    lo_np = np.asarray(log_lo_vec)[free_idx]
+    hi_np = np.asarray(log_hi_vec)[free_idx]
+    at_bound = (u0_np - lo_np < precond_delta) | (hi_np - u0_np < precond_delta)
 
     if precondition:
         lj = jax.jit(log_joint)
@@ -1363,9 +1426,9 @@ def fit_vi(
             # half-clipped parabola and reports a curvature that is far too large --
             # the parameter comes out with an absurdly tight "posterior" precisely
             # where it is least determined. Step to the interior side instead.
-            if log_lo_vec is not None and u0_np[j] - lo_np[j] < d:
+            if u0_np[j] - lo_np[j] < d:
                 hjj = -(f(2 * d) - 2.0 * f(d) + f0) / d**2       # forward
-            elif log_lo_vec is not None and hi_np[j] - u0_np[j] < d:
+            elif hi_np[j] - u0_np[j] < d:
                 hjj = -(f(-2 * d) - 2.0 * f(-d) + f0) / d**2     # backward
             else:
                 hjj = -(f(d) - 2.0 * f0 + f(-d)) / d**2          # centred
