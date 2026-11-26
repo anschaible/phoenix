@@ -1,4 +1,5 @@
 import pytest
+import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
@@ -10,8 +11,13 @@ from phoenix.distribution_functions.disk import (
     sigmaR_of_Rc,
     sigmaz_of_Rc,
     sigma_age,
-    f_disc_from_params
+    f_disc_from_params,
+    R0,
+    L0,
 )
+
+# Disk mass handed to the DF
+MASS = 5.0e10
 
 # --- Helpers for Real Physics Testing ---
 
@@ -39,17 +45,13 @@ def harmonic_params():
 
 @pytest.fixture
 def disk_params():
-    """Standard Milky Way-ish disk parameters."""
+    """Standard Milky Way-ish disk parameters (dispersions quoted at R0 = 8 kpc)."""
     return {
-        "R0": 8.0,
         "Rd": 2.5,
-        "Sigma0": 100.0,
         "RsigR": 4.0,
         "RsigZ": 4.0,
         "sigmaR0_R0": 30.0,
         "sigmaz0_R0": 20.0,
-        "L0": 10.0,      
-        "Rinit_for_Rc": 8.0
     }
 
 # ==========================================
@@ -57,27 +59,31 @@ def disk_params():
 # ==========================================
 
 def test_Sigma_exp():
-    """Test exponential surface density."""
-    R0, Rd, Sigma0 = 8.0, 2.5, 100.0
-    
-    # Check normalization at R0
-    assert jnp.isclose(Sigma_exp(R0, R0, Rd, Sigma0), Sigma0)
-    
+    """Test exponential surface density: its amplitude follows from the disk mass."""
+    Rd = 2.5
+
+    # Central value and mass: the surface density integrates to the mass
+    assert jnp.isclose(Sigma_exp(0.0, Rd, MASS), MASS / (2 * jnp.pi * Rd**2))
+    R = np.linspace(0.0, 40 * Rd, 200_001)
+    mass = np.trapezoid(2 * np.pi * R * np.asarray(Sigma_exp(R, Rd, MASS), dtype=np.float64), R)
+    assert np.isclose(mass, MASS, rtol=1e-5)
+
     # Check scale length decay
-    val_at_scale = Sigma_exp(R0 + Rd, R0, Rd, Sigma0)
-    assert jnp.isclose(val_at_scale, Sigma0 * jnp.exp(-1.0))
+    val_at_scale = Sigma_exp(R0 + Rd, Rd, MASS)
+    assert jnp.isclose(val_at_scale, Sigma_exp(R0, Rd, MASS) * jnp.exp(-1.0))
 
 def test_sigma_profiles():
     """Test velocity dispersion profiles."""
-    R0, Rsig, sig0 = 8.0, 4.0, 30.0
-    
-    # Normalization
-    assert jnp.isclose(sigmaR_of_Rc(R0, R0, Rsig, sig0), sig0)
-    
+    Rsig, sig0 = 4.0, 30.0
+
+    # Normalization at the reference radius R0
+    assert jnp.isclose(sigmaR_of_Rc(R0, Rsig, sig0), sig0)
+    assert jnp.isclose(sigmaz_of_Rc(R0, Rsig, sig0), sig0)
+
     # Gradient check: inner galaxy (R < R0) should be hotter
-    assert sigmaR_of_Rc(4.0, R0, Rsig, sig0) > sig0
+    assert sigmaR_of_Rc(4.0, Rsig, sig0) > sig0
     # Outer galaxy (R > R0) should be cooler
-    assert sigmaR_of_Rc(12.0, R0, Rsig, sig0) < sig0
+    assert sigmaR_of_Rc(12.0, Rsig, sig0) < sig0
 
 def test_sigma_age():
     """Test the age-velocity dispersion relation (AVR)."""
@@ -112,7 +118,7 @@ def test_df_runnable(harmonic_params, disk_params):
     val = f_disc_from_params(
         Jr, Jz, Jphi, 
         harmonic_potential, harmonic_params, 
-        disk_params
+        disk_params, MASS
     )
     
     assert val.shape == (3,)
@@ -141,9 +147,8 @@ def test_df_analytic_harmonic(harmonic_params, disk_params):
     nu_expected = nu0               # 1.0
     
     # 2. Calculate EXPECTED Profiles at Rc=4.0
-    # Params from fixture: R0=8.0, Rd=2.5, Rsig=4.0
-    R0 = disk_params['R0']
-    Sigma_expected = disk_params['Sigma0'] * jnp.exp(-(Rc_expected - R0)/disk_params['Rd'])
+    # Params from fixture: Rd=2.5, Rsig=4.0, dispersions quoted at R0=8.0
+    Sigma_expected = MASS / (2 * jnp.pi * disk_params['Rd']**2) * jnp.exp(-Rc_expected / disk_params['Rd'])
     sigR_expected  = disk_params['sigmaR0_R0'] * jnp.exp((R0 - Rc_expected)/disk_params['RsigR'])
     sigZ_expected  = disk_params['sigmaz0_R0'] * jnp.exp((R0 - Rc_expected)/disk_params['RsigZ'])
     
@@ -155,7 +160,7 @@ def test_df_analytic_harmonic(harmonic_params, disk_params):
     prefactor = (Om_expected * Sigma_expected * nu_expected) / (
         2 * jnp.pi**2 * sigR_expected**2 * sigZ_expected**2 * kappa_expected
     )
-    rot_factor = 0.5 * (1.0 + jnp.tanh(Jphi / disk_params['L0']))
+    rot_factor = 0.5 * (1.0 + jnp.tanh(Jphi / L0))
     
     expected_val = prefactor * rot_factor
     
@@ -163,7 +168,7 @@ def test_df_analytic_harmonic(harmonic_params, disk_params):
     calculated_val = f_disc_from_params(
         Jr, Jz, Jphi, 
         harmonic_potential, harmonic_params, 
-        disk_params
+        disk_params, MASS
     )
     
     # Check with reasonable tolerance
@@ -187,16 +192,46 @@ def test_df_guiding_centres_follow_Sigma(disk_params, nu0):
     Lz = omega0 * Rc**2
     dLz_dRc = 2.0 * omega0 * Rc
 
-    f0 = jax.vmap(lambda L: f_disc_from_params(0.0, 0.0, L, harmonic_potential, (omega0, nu0), disk_params))(Lz)
+    f0 = jax.vmap(lambda L: f_disc_from_params(0.0, 0.0, L, harmonic_potential, (omega0, nu0),
+                                                disk_params, MASS))(Lz)
 
-    R0 = disk_params['R0']
-    Sigma = disk_params['Sigma0'] * jnp.exp(-(Rc - R0) / disk_params['Rd'])
+    Sigma = MASS / (2 * jnp.pi * disk_params['Rd']**2) * jnp.exp(-Rc / disk_params['Rd'])
     sigR = disk_params['sigmaR0_R0'] * jnp.exp((R0 - Rc) / disk_params['RsigR'])
     sigZ = disk_params['sigmaz0_R0'] * jnp.exp((R0 - Rc) / disk_params['RsigZ'])
-    rot = 0.5 * (1.0 + jnp.tanh(Lz / disk_params['L0']))
+    rot = 0.5 * (1.0 + jnp.tanh(Lz / L0))
 
     dM_dRc = (2 * jnp.pi)**3 * f0 * sigR**2 / (2.0 * omega0) * sigZ**2 / nu0 * dLz_dRc
     assert jnp.allclose(dM_dRc, 2 * jnp.pi * Rc * Sigma * rot, rtol=1e-3)
+
+def test_df_carries_the_disk_mass(disk_params):
+    """
+    (2 pi)^3 times the integral of the qDF over the actions is the mass it is handed:
+    J_R and J_z integrate analytically (sigma_R^2 / kappa, sigma_z^2 / nu), and the
+    prograde and retrograde orbits at |J_phi| together carry 2 pi Rc Sigma(Rc) dRc.
+    """
+    omega0, nu0 = 1.0, 3.0
+    Rc = jnp.linspace(1e-3, 16 * disk_params['Rd'], 20_000)    # 2e-6 of the mass lies beyond
+    Lz = omega0 * Rc**2
+
+    f = lambda L: f_disc_from_params(0.0, 0.0, L, harmonic_potential, (omega0, nu0), disk_params, MASS)
+    f_both = jax.vmap(lambda L: f(L) + f(-L))(Lz)
+    sigR = disk_params['sigmaR0_R0'] * jnp.exp((R0 - Rc) / disk_params['RsigR'])
+    sigZ = disk_params['sigmaz0_R0'] * jnp.exp((R0 - Rc) / disk_params['RsigZ'])
+    dM_dRc = (2 * jnp.pi)**3 * f_both * sigR**2 / (2.0 * omega0) * sigZ**2 / nu0 * 2.0 * omega0 * Rc
+
+    mass = np.trapezoid(np.asarray(dM_dRc, dtype=np.float64), np.asarray(Rc, dtype=np.float64))
+    assert np.isclose(mass, MASS, rtol=1e-3)
+
+@pytest.mark.parametrize("extra", ["R0", "Sigma0", "L0", "Rinit_for_Rc"])
+def test_df_rejects_the_former_parameters(harmonic_params, disk_params, extra):
+    """Sigma0 follows from the mass and R0, L0 and the start of the R_c solve are fixed, so a
+    dictionary that still sets them must fail rather than be silently ignored."""
+    with pytest.raises(ValueError, match="takes the parameters"):
+        f_disc_from_params(1.0, 1.0, 10.0, harmonic_potential, harmonic_params,
+                           dict(disk_params, **{extra: 8.0}), MASS)
+    incomplete = {k: v for k, v in disk_params.items() if k != "Rd"}
+    with pytest.raises(ValueError, match="takes the parameters"):
+        f_disc_from_params(1.0, 1.0, 10.0, harmonic_potential, harmonic_params, incomplete, MASS)
 
 def test_df_jit_compatible(harmonic_params, disk_params):
     """Ensure the function can be JIT compiled (crucial for performance)."""
@@ -215,10 +250,10 @@ def test_df_jit_compatible(harmonic_params, disk_params):
     Jr, Jz, Jphi = 1.0, 1.0, 10.0
     
     # First run (compilation)
-    res1 = jitted_func(Jr, Jz, Jphi, theta=harmonic_params, params=disk_params)
+    res1 = jitted_func(Jr, Jz, Jphi, theta=harmonic_params, params=disk_params, mass=MASS)
     
     # Second run (cached)
-    res2 = jitted_func(Jr, Jz, Jphi, theta=harmonic_params, params=disk_params)
+    res2 = jitted_func(Jr, Jz, Jphi, theta=harmonic_params, params=disk_params, mass=MASS)
     
     assert jnp.isclose(res1, res2)
 
@@ -230,7 +265,7 @@ def test_autodiff_gradients(harmonic_params, disk_params):
         return f_disc_from_params(
             Jr, Jz, Jphi, 
             harmonic_potential, harmonic_params, 
-            disk_params
+            disk_params, MASS
         )
     
     # Actions: Jr, Jz, Jphi
@@ -248,8 +283,8 @@ def test_autodiff_gradients(harmonic_params, disk_params):
 def test_df_retrograde_orbits_use_the_guiding_radius_of_abs_jphi(harmonic_params, disk_params):
     """A retrograde orbit has the guiding radius of its prograde mirror image, so the qDF at
     -J_phi differs from the one at +J_phi only by the rotation factor (1 + tanh(J_phi / L0)) / 2."""
-    L, L0 = 30.0, disk_params["L0"]
-    f_pro = f_disc_from_params(5.0, 2.0, L, harmonic_potential, harmonic_params, disk_params)
-    f_retro = f_disc_from_params(5.0, 2.0, -L, harmonic_potential, harmonic_params, disk_params)
+    L = 30.0
+    f_pro = f_disc_from_params(5.0, 2.0, L, harmonic_potential, harmonic_params, disk_params, MASS)
+    f_retro = f_disc_from_params(5.0, 2.0, -L, harmonic_potential, harmonic_params, disk_params, MASS)
     expected = (1.0 - jnp.tanh(L / L0)) / (1.0 + jnp.tanh(L / L0))
     assert jnp.isclose(f_retro / f_pro, expected, rtol=1e-4)

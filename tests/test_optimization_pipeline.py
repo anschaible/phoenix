@@ -469,18 +469,16 @@ def test_fit_decreases_the_loss_from_a_perturbed_start(fake_mapper, all_params,
 def test_fit_holds_frozen_parameters_fixed(fake_mapper, all_params, obs_maps):
     """Frozen parameters have their gradient zeroed, so they must not move."""
     pot, disk, bulge = all_params
-    frozen = ('Sigma0', 'N0_spheroid', 'L0', 'M_halo')
+    frozen = ('RsigZ', 'eta_spheroid', 'M_halo')
     res = fit(fake_mapper, obs_maps, pot, disk, bulge,
               **_fit_kwargs(n_steps=6, frozen_params=frozen))
 
     np.testing.assert_allclose(float(res['pot_params']['M_halo']), pot['M_halo'],
                                rtol=1e-5)
-    np.testing.assert_allclose(float(res['disk_df_params']['Sigma0']), disk['Sigma0'],
+    np.testing.assert_allclose(float(res['disk_df_params']['RsigZ']), disk['RsigZ'],
                                rtol=1e-5)
-    np.testing.assert_allclose(float(res['disk_df_params']['L0']), disk['L0'],
-                               rtol=1e-5)
-    np.testing.assert_allclose(float(res['bulge_df_params']['N0_spheroid']),
-                               bulge['N0_spheroid'], rtol=1e-5)
+    np.testing.assert_allclose(float(res['bulge_df_params']['eta_spheroid']),
+                               bulge['eta_spheroid'], rtol=1e-5)
     # something must still have moved, otherwise the test proves nothing
     assert float(res['pot_params']['M_disk']) != pot['M_disk']
 
@@ -1092,16 +1090,19 @@ def test_observational_noise_has_the_stated_errors():
     assert not np.allclose(np.asarray(other['v_rot']), np.asarray(noisy['v_rot']))
 
 
-def test_fit_freezes_the_non_identifiable_parameters_by_default(fake_mapper, all_params, obs_maps):
+def test_fit_fits_every_parameter_by_default(fake_mapper, all_params, obs_maps):
+    """The DFs take no parameter the maps cannot see (their amplitudes follow from M_disk and
+    M_bulge, the disk's R0 and L0 are constants), so nothing is frozen by default and every
+    parameter has a gradient: each moves in the first steps."""
+    assert DEFAULT_FROZEN_PARAMS == ()
     pot, disk, bulge = all_params
     start = ({k: v * 1.2 for k, v in pot.items()}, {k: v * 1.2 for k, v in disk.items()},
              {k: v * 1.2 for k, v in bulge.items()})
     res = fit(fake_mapper, obs_maps, *start, n_steps=3, loss_weights=(1.0, 1.0, 1.0, 0.0), **CFG)
     final = {**res['pot_params'], **res['disk_df_params'], **res['bulge_df_params']}
     initial = {**start[0], **start[1], **start[2]}
-    for k in DEFAULT_FROZEN_PARAMS:
-        np.testing.assert_allclose(float(final[k]), initial[k], rtol=1e-5)
-    assert any(abs(float(final[k]) / initial[k] - 1) > 1e-4 for k in ('M_disk', 'Rd', 'J0_spheroid'))
+    for k in initial:
+        assert abs(float(final[k]) / initial[k] - 1) > 1e-4, k
 
 
 class _BoxMapper:

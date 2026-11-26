@@ -49,10 +49,9 @@ if os.environ.get("TOY_QUICK"):  # a few-minute run of every cell, to check the 
 
 POT_NOMINAL = {"M_halo": 1e12, "a_halo": 20.0, "M_disk": 5e10, "a_disk": 3.0, "b_disk": 0.3,
                "M_bulge": 1e10, "a_bulge": 1.0}
-DISK_NOMINAL = {"R0": 8.0, "Rd": 3.0, "Sigma0": 1000.0, "RsigR": 6.0, "RsigZ": 6.0,
-                "sigmaR0_R0": 35.0, "sigmaz0_R0": 20.0, "L0": 10.0, "Rinit_for_Rc": 8.0}
-BULGE_NOMINAL = {"N0_spheroid": 1e10, "J0_spheroid": 100.0, "Gamma_spheroid": 1.5,
-                 "Beta_spheroid": 4.5, "eta_spheroid": 1.0}
+DISK_NOMINAL = {"Rd": 3.0, "RsigR": 6.0, "RsigZ": 6.0, "sigmaR0_R0": 35.0, "sigmaz0_R0": 20.0}
+BULGE_NOMINAL = {"J0_spheroid": 100.0, "Gamma_spheroid": 1.5, "Beta_spheroid": 4.5,
+                 "eta_spheroid": 1.0}
 GROUPS = (tuple(POT_NOMINAL), tuple(DISK_NOMINAL), tuple(BULGE_NOMINAL))
 
 # The baryonic potential is solved for self-consistency; these parameters are fitted.

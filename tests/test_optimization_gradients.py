@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 from jax.flatten_util import ravel_pytree
 
+from phoenix.distribution_functions.disk import DISK_DF_PARAMS
 from phoenix.optimization.observables import bin_maps, sample_and_map_particles
 from phoenix.optimization.pipeline import (
     baryonic_potential_raw,
@@ -62,7 +63,7 @@ def _as_float64(params_log):
 # END TO END
 # ==============================================================================
 def test_loss_gradient_matches_finite_differences(fake_mapper, all_params):
-    """Every one of the 21 parameter gradients equals a central finite difference of the
+    """Every one of the 16 parameter gradients equals a central finite difference of the
     full objective (data terms + Poisson penalty), with the proposals held fixed."""
     with jax.enable_x64(True):
         loss_fn, params_log = _loss_setup(fake_mapper, all_params)
@@ -78,8 +79,8 @@ def test_loss_gradient_matches_finite_differences(fake_mapper, all_params):
                        / (2 * h) for i in range(vec0.size)])
 
     assert np.all(np.isfinite(grad))
-    # Sigma0 and N0_spheroid cancel in the mass normalisation and Rinit_for_Rc is only
-    # the Newton start, so a few entries are ~0; compare those on an absolute scale.
+    # Every parameter carries gradient (the DF amplitudes follow from the masses and are no
+    # parameters); atol only guards the smallest entries, ~1e-3 of the largest, against rounding.
     np.testing.assert_allclose(grad, fd, rtol=1e-4, atol=1e-6 * np.max(np.abs(fd)))
 
 
@@ -190,7 +191,8 @@ def test_df_parameters_reach_the_tracers_through_the_weights_only(fake_mapper, a
     weights = _jacobian_norms(fake_mapper, all_params, lambda t: t[6] / 1e10)
     phase_space = _jacobian_norms(fake_mapper, all_params, lambda t: jnp.stack(t[:6]))
 
-    for k in ('Rd', 'RsigR', 'RsigZ', 'sigmaR0_R0', 'sigmaz0_R0', 'R0', 'L0'):
+    assert set(weights['disk']) == set(DISK_DF_PARAMS)
+    for k in DISK_DF_PARAMS:
         assert weights['disk'][k] > 0.0, k
     for k in ('J0_spheroid', 'Gamma_spheroid', 'Beta_spheroid', 'eta_spheroid'):
         assert weights['bulge'][k] > 0.0, k

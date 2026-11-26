@@ -10,8 +10,20 @@ from phoenix.surrogate.mapper import installed_metadata
 
 
 # HELPER FUNCTIONS
-def spheroid_df_wrapper(Jr, Jz, Jphi, Phi_xyz, theta, params):
-    return f_double_power_law(Jr, Jz, Jphi, params)
+def disk_df_wrapper(mass):
+    """The quasi-isothermal DF normalised to `mass`, as a DF with the samplers' signature
+    df(Jr, Jz, Jphi, Phi_xyz, theta, params)."""
+    def df(Jr, Jz, Jphi, Phi_xyz, theta, params):
+        return f_disc_from_params(Jr, Jz, Jphi, Phi_xyz, theta, params, mass)
+    return df
+
+
+def spheroid_df_wrapper(mass):
+    """The double power law normalised to `mass`, as a DF with the samplers' signature
+    df(Jr, Jz, Jphi, Phi_xyz, theta, params); it does not depend on the potential."""
+    def df(Jr, Jz, Jphi, Phi_xyz, theta, params):
+        return f_double_power_law(Jr, Jz, Jphi, params, mass)
+    return df
 
 
 # Action range (J_R, J_z, |J_phi|, kpc km/s) of the surrogate `PhoenixMapper()` loads. Outside
@@ -64,8 +76,10 @@ def sample_and_map_particles(
         mapper: The Phoenix neural network surrogate used to map actions to phase space.
         pot_params (dict): Gravitational potential parameters. Expected keys:
             'M_halo', 'a_halo', 'M_disk', 'a_disk', 'b_disk', 'M_bulge', 'a_bulge'.
-        disk_df_params (dict): Parameters governing the disk's distribution function.
-        bulge_df_params (dict): Parameters governing the bulge's distribution function.
+        disk_df_params (dict): Parameters governing the disk's distribution function
+            (Rd, RsigR, RsigZ, sigmaR0_R0, sigmaz0_R0). Its surface density follows from M_disk.
+        bulge_df_params (dict): Parameters governing the bulge's distribution function
+            (J0, Gamma, Beta, eta). Its normalisation N0 follows from M_bulge.
         N_disk (int, optional): Number of disk candidates to sample. Defaults to 100,000.
         N_bulge (int, optional): Number of bulge candidates to sample. Defaults to 100,000.
         prng_seed (int, optional): Seed for the JAX pseudo-random number generator. Defaults to 42.
@@ -130,6 +144,8 @@ def sample_and_map_particles(
     key = jax.random.PRNGKey(prng_seed)
 
     # Disk
+    # The qDF carries the disk mass of the potential, which sets its surface density
+    disk_df = disk_df_wrapper(M_disk)
     # envelope_max=None -> the sampler auto-calibrates the rejection envelope from
     # the candidates' own max DF value. This is essential for optimization from
     # far-off starts: a fixed envelope computed at a single hard-coded action point
@@ -143,13 +159,13 @@ def sample_and_map_particles(
         # Independent exponentials with fixed scales at R0 gave an ESS of 0.1-3% of N,
         # with single cold outer-disk orbits carrying up to 85% of the disk mass.
         cand_disk, w_disk = sample_df_importance(
-            df=f_disc_from_params, key=subkey, params=disk_df_params,
+            df=disk_df, key=subkey, params=disk_df_params,
             Phi_xyz=total_potential, theta=(), n_candidates=N_disk,
             proposal=qdf_proposal(galaxy_potential(proposal_pot), (), proposal_disk),
         )
     else:
         cand_disk, w_disk = sample_df_potential(
-            df=f_disc_from_params, key=subkey, params=disk_df_params, Phi_xyz=total_potential,
+            df=disk_df, key=subkey, params=disk_df_params, Phi_xyz=total_potential,
             theta=(), n_candidates=N_disk, envelope_max=None,
             J_bounds=(100.0, 50.0, 3000.0), tau=0.05
         )
@@ -157,6 +173,8 @@ def sample_and_map_particles(
     angles_disk = jax.random.uniform(subkey, shape=(N_disk, 3), minval=0.0, maxval=2*jnp.pi)
 
     # Bulge
+    # The double power law carries the bulge mass of the potential, which sets its N0
+    bulge_df = spheroid_df_wrapper(M_bulge)
     key, subkey = jax.random.split(key)
     if sampler == "importance":
         # Proposal exactly proportional to the double power law: Jtot from a beta-prime
@@ -166,13 +184,13 @@ def sample_and_map_particles(
         # N ~ 10^4, falling with N. The beta-prime candidates move strongly with Beta and
         # Gamma, so fits keep `proposal_params` fixed (see `pipeline.fit`).
         cand_bulge, w_bulge = sample_df_importance(
-            df=spheroid_df_wrapper, key=subkey, params=bulge_df_params,
+            df=bulge_df, key=subkey, params=bulge_df_params,
             Phi_xyz=total_potential, theta=(), n_candidates=N_bulge,
             proposal=double_power_law_proposal(proposal_bulge),
         )
     else:
         cand_bulge, w_bulge = sample_df_potential(
-            df=spheroid_df_wrapper, key=subkey, params=bulge_df_params, Phi_xyz=total_potential,
+            df=bulge_df, key=subkey, params=bulge_df_params, Phi_xyz=total_potential,
             theta=(), n_candidates=N_bulge, envelope_max=None,
             J_bounds=(500.0, 500.0, 500.0), tau=0.05
         )

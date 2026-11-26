@@ -9,26 +9,54 @@ from jax.scipy.stats import gamma as gamma_dist
 from phoenix.distribution_functions.frequencies import Omega, kappa, nu, Rc_from_Lz, vcirc
 
 # ==============================================================================
+# PARAMETERS AND FIXED QUANTITIES OF THE DISK DF
+# ==============================================================================
+# The qDF has five free parameters. The rest of Binney & McMillan's parametrisation is
+# derived or fixed:
+# - Sigma0, the amplitude of the surface density, follows from the disk mass (`Sigma_exp`);
+# - R0 is the reference radius at which the dispersion amplitudes sigmaR0_R0 and sigmaz0_R0
+#   are quoted. It only enters as sigma0 * exp(R0 / Rsigma), so moving it rescales them;
+# - L0 sets the share of counter-rotating orbits, which live at |J_phi| <~ L0 in the very
+#   centre (0.09% of the disk mass of the README's galaxy);
+# - RC_INIT is the starting radius of the Newton solve for R_c(|J_phi|).
+DISK_DF_PARAMS = ("Rd", "RsigR", "RsigZ", "sigmaR0_R0", "sigmaz0_R0")
+R0 = 8.0        # kpc
+L0 = 10.0       # kpc km/s
+RC_INIT = 8.0   # kpc
+
+
+def _check_disk_df_params(params: Dict) -> None:
+    """The disk DF takes exactly the parameters of DISK_DF_PARAMS."""
+    if set(params) != set(DISK_DF_PARAMS):
+        raise ValueError(
+            f"The disk DF takes the parameters {DISK_DF_PARAMS}, got {tuple(params)}. "
+            "Sigma0 follows from the disk mass, and R0, L0 and the start of the R_c solve are "
+            "fixed (disk.R0, disk.L0, disk.RC_INIT).")
+
+
+# ==============================================================================
 # DISK RADIAL PROFILES
 # ==============================================================================
 @jax.jit
-def Sigma_exp(Rc: ArrayLike, R0: ArrayLike, Rd: ArrayLike, Sigma0: ArrayLike) -> Float[Array, "..."]:
-    """Exponential surface density profile Sigma(Rc) = Sigma0 * exp(-(Rc-R0)/Rd)"""
-    Rc, R0, Rd, Sigma0 = map(jnp.asarray, (Rc, R0, Rd, Sigma0))
-    return Sigma0 * jnp.exp(-(Rc - R0) / jnp.clip(Rd, 1e-12))
+def Sigma_exp(Rc: ArrayLike, Rd: ArrayLike, mass: ArrayLike) -> Float[Array, "..."]:
+    """Exponential surface density of a disk of mass `mass`, Sigma(Rc) = mass / (2 pi Rd^2)
+    * exp(-Rc/Rd); its value at R0 is Sigma0 = mass * exp(-R0/Rd) / (2 pi Rd^2)"""
+    Rc, Rd, mass = map(jnp.asarray, (Rc, Rd, mass))
+    Rd = jnp.clip(Rd, 1e-12)
+    return mass / (2.0 * jnp.pi * Rd**2) * jnp.exp(-Rc / Rd)
 
 @jax.jit
-def sigmaR_of_Rc(Rc: ArrayLike, R0: ArrayLike, RsigR: ArrayLike, sigmaR0_at_R0: ArrayLike) -> Float[Array, "..."]:
-    """Radial velocity dispersion profile sigmaR(Rc) = sigmaR0_at_R0 * exp((R0-Rc)/RsigR)"""
-    Rc, R0, RsigR, sigmaR0_at_R0 = map(jnp.asarray, (Rc, R0, RsigR, sigmaR0_at_R0))
-    sigmaR_val = sigmaR0_at_R0 * jnp.exp((R0 - Rc) / jnp.clip(RsigR, 1e-3))
+def sigmaR_of_Rc(Rc: ArrayLike, RsigR: ArrayLike, sigmaR0_R0: ArrayLike) -> Float[Array, "..."]:
+    """Radial velocity dispersion profile sigmaR(Rc) = sigmaR0_R0 * exp((R0-Rc)/RsigR)"""
+    Rc, RsigR, sigmaR0_R0 = map(jnp.asarray, (Rc, RsigR, sigmaR0_R0))
+    sigmaR_val = sigmaR0_R0 * jnp.exp((R0 - Rc) / jnp.clip(RsigR, 1e-3))
     return jnp.clip(sigmaR_val, 1e-3)
 
 @jax.jit
-def sigmaz_of_Rc(Rc: ArrayLike, R0: ArrayLike, RsigZ: ArrayLike, sigmaz0_at_R0: ArrayLike) -> Float[Array, "..."]:
-    """Vertical velocity dispersion profile sigmaz(Rc) = sigmaz0_at_R0 * exp((R0-Rc)/RsigZ)"""
-    Rc, R0, RsigZ, sigmaz0_at_R0 = map(jnp.asarray, (Rc, R0, RsigZ, sigmaz0_at_R0))
-    sigmaz_val = sigmaz0_at_R0 * jnp.exp((R0 - Rc) / jnp.clip(RsigZ, 1e-3))
+def sigmaz_of_Rc(Rc: ArrayLike, RsigZ: ArrayLike, sigmaz0_R0: ArrayLike) -> Float[Array, "..."]:
+    """Vertical velocity dispersion profile sigmaz(Rc) = sigmaz0_R0 * exp((R0-Rc)/RsigZ)"""
+    Rc, RsigZ, sigmaz0_R0 = map(jnp.asarray, (Rc, RsigZ, sigmaz0_R0))
+    sigmaz_val = sigmaz0_R0 * jnp.exp((R0 - Rc) / jnp.clip(RsigZ, 1e-3))
     return jnp.clip(sigmaz_val, 1e-3)
 
 @jax.jit
@@ -45,39 +73,39 @@ def sigma_age(sigma_ref: ArrayLike, tau: ArrayLike, tau1: ArrayLike, taum: Array
 def quasi_isothermal_df(
     JR: ArrayLike, Jz: ArrayLike, Jphi: ArrayLike,
     Phi_xyz: Callable, *theta: ArrayLike,
-    R0: ArrayLike, Rd: ArrayLike, Sigma0: ArrayLike,
-    RsigR: ArrayLike, RsigZ: ArrayLike,
+    Rd: ArrayLike, RsigR: ArrayLike, RsigZ: ArrayLike,
     sigmaR0_R0: ArrayLike, sigmaz0_R0: ArrayLike,
-    L0: ArrayLike,
-    Rinit_for_Rc: ArrayLike = 8.0,
+    mass: ArrayLike,
 ) -> Float[Array, "..."]:
     """
     Quasi-isothermal distribution function in action space (Binney & McMillan 2011),
-    normalised so that its guiding centres carry the surface density Sigma(R_c):
+    normalised to the disk mass `mass`:
 
         f = Omega Sigma nu / (2 pi^2 sigma_R^2 sigma_z^2 kappa) exp(-kappa J_R / sigma_R^2)
             exp(-nu J_z / sigma_z^2) (1 + tanh(J_phi / L0)) / 2,
 
     with every quantity taken at the guiding radius R_c(|J_phi|) and the frequencies
-    computed from the potential.
+    computed from the potential. Its guiding centres carry the surface density
+    Sigma(R_c) = mass / (2 pi Rd^2) exp(-R_c / Rd), so (2 pi)^3 times the integral of f
+    over the actions is `mass`. The dispersions are quoted at the reference radius R0, and
+    L0 is fixed (module constants).
     """
     JR, Jz, Jphi = jnp.asarray(JR), jnp.asarray(Jz), jnp.asarray(Jphi)
-    R0, Rd, Sigma0 = jnp.asarray(R0), jnp.asarray(Rd), jnp.asarray(Sigma0)
-    RsigR, RsigZ = jnp.asarray(RsigR), jnp.asarray(RsigZ)
+    Rd, RsigR, RsigZ = jnp.asarray(Rd), jnp.asarray(RsigR), jnp.asarray(RsigZ)
     sigmaR0_R0, sigmaz0_R0 = jnp.asarray(sigmaR0_R0), jnp.asarray(sigmaz0_R0)
-    L0, Rinit_for_Rc = jnp.asarray(L0), jnp.asarray(Rinit_for_Rc)
+    mass = jnp.asarray(mass)
     theta = tuple(jnp.asarray(t) for t in theta)
 
     # Guiding radius of |J_phi|: retrograde orbits have the guiding radius of their
     # prograde mirror image (their weight is suppressed by the tanh factor below).
-    Rc  = Rc_from_Lz(Phi_xyz, jnp.abs(Jphi), Rinit_for_Rc, *theta)
+    Rc  = Rc_from_Lz(Phi_xyz, jnp.abs(Jphi), RC_INIT, *theta)
     Om  = Omega(Phi_xyz, Rc, *theta)
     kap = kappa(Phi_xyz, Rc, *theta)
     nv  = nu(Phi_xyz, Rc, *theta)
 
-    Sigma = Sigma_exp(Rc, R0, Rd, Sigma0)
-    sigR  = sigmaR_of_Rc(Rc, R0, RsigR, sigmaR0_R0)
-    sigZ  = sigmaz_of_Rc(Rc, R0, RsigZ, sigmaz0_R0)
+    Sigma = Sigma_exp(Rc, Rd, mass)
+    sigR  = sigmaR_of_Rc(Rc, RsigR, sigmaR0_R0)
+    sigZ  = sigmaz_of_Rc(Rc, RsigZ, sigmaz0_R0)
 
     # Binney & McMillan (2011): the vertical factor nu/(2 pi sigz^2) exp(-nu Jz/sigz^2)
     # needs nu to be normalised. Without it the guiding centres follow Sigma/nu, which
@@ -86,32 +114,26 @@ def quasi_isothermal_df(
     pref = (Om * Sigma * nv) / (2.0 * jnp.pi**2 * sigR**2 * sigZ**2 * kap)
     eR   = jnp.exp(- kap * JR / sigR**2)
     eZ   = jnp.exp(- nv  * Jz / sigZ**2)
-    # (1 + tanh(J_phi / L0)) / 2, written as a sigmoid: 1 + tanh cancels to 0 in float32
-    # for J_phi < -9 L0, the sigmoid stays accurate on the retrograde side.
+    # (1 + tanh(J_phi / L0)) / 2, written as a sigmoid
     rot  = jax.nn.sigmoid(2.0 * Jphi / L0)
 
     return pref * eR * eZ * rot
 
 @functools.partial(jax.jit, static_argnums=(3,))
-def f_disc_from_params(Jr: ArrayLike, Jz: ArrayLike, Jphi: ArrayLike, Phi_xyz: Callable, theta: tuple, params: Dict):  
-    """Wrapper function to compute the quasi-isothermal disk DF from a parameter dictionary."""
-    R0 = params["R0"]
-    Rd = params["Rd"]
-    Sigma0 = params["Sigma0"]
-    RsigR = params["RsigR"]
-    RsigZ = params["RsigZ"]
-    sigmaR0_R0 = params["sigmaR0_R0"]
-    sigmaz0_R0 = params["sigmaz0_R0"]
-    L0 = params["L0"]
-    Rinit_for_Rc = params.get("Rinit_for_Rc", 8.0)
-
+def f_disc_from_params(Jr: ArrayLike, Jz: ArrayLike, Jphi: ArrayLike, Phi_xyz: Callable, theta: tuple,
+                       params: Dict, mass: ArrayLike):
+    """
+    The quasi-isothermal disk DF (`quasi_isothermal_df`) from a parameter dictionary with
+    exactly the five free parameters DISK_DF_PARAMS, normalised to the disk mass `mass`
+    (e.g. M_disk of the potential), which sets the amplitude of the surface density.
+    """
+    _check_disk_df_params(params)
     return quasi_isothermal_df(
         Jr, Jz, Jphi,
         Phi_xyz, *theta,
-        R0=R0, Rd=Rd, Sigma0=Sigma0,
-        RsigR=RsigR, RsigZ=RsigZ,
-        sigmaR0_R0=sigmaR0_R0, sigmaz0_R0=sigmaz0_R0,
-        L0=L0, Rinit_for_Rc=Rinit_for_Rc,
+        Rd=params["Rd"], RsigR=params["RsigR"], RsigZ=params["RsigZ"],
+        sigmaR0_R0=params["sigmaR0_R0"], sigmaz0_R0=params["sigmaz0_R0"],
+        mass=mass,
     )
 
 
@@ -131,10 +153,10 @@ def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
     with Rc = Rc(|Lz|). The sign is retrograde with the qDF's own probability at that |Lz|, so
     the rotation factor and the exponential factors of the qDF cancel in f/q: the importance
     weights depend only on |Lz| and stay close to uniform (high effective sample size).
-    Retrograde orbits are part of the qDF (all at |Lz| <~ L0, in the centre of the disk): in
-    the README's toy galaxy they carry 0.09% of the disk mass at L0 = 10 kpc km/s, 0.56% at
-    L0 = 50 and 2.6% at L0 = 200. A proposal without them leaves them out of every map and
-    makes L0 a parameter without effect.
+    Retrograde orbits are part of the qDF (all at |Lz| <~ L0, in the centre of the disk): they
+    carry 0.09% of the disk mass in the README's toy galaxy, 3% for a compact disk (Rd = 0.5
+    kpc) in its halo and disk potential without the bulge. A proposal without them leaves them
+    out of every map.
 
     The proposal is a fixed reference density: ``params`` and ``theta`` enter through
     ``stop_gradient``, so gradients of the weights with respect to the DF parameters come only
@@ -154,8 +176,8 @@ def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
         curve has Lz ~ Gamma(2, Rd * vc)).
     Lz_scale : float, optional
         Scale of the Gamma proposal for |Lz|. By default it is set so that the proposal has
-        the same mean |Lz| as the DF, using the |Lz| marginal of the qDF,
-        (f(0, 0, Lz) + f(0, 0, -Lz)) * sigma_R^2 / kappa * sigma_z^2 / nu, on a grid up to
+        the same mean |Lz| as the DF, using the |Lz| marginal of the qDF (both senses of
+        rotation together), 4 pi Omega Sigma / kappa^2 at R_c(|Lz|), on a grid up to
         10 * Rd * vc(R0).
 
     Returns
@@ -163,29 +185,30 @@ def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
     proposal : Callable
         Function (key, n) -> (candidates (n, 3) as (Jr, Jz, Lz), log_q (n,)).
     """
+    _check_disk_df_params(params)
     params = {k: jax.lax.stop_gradient(jnp.asarray(v)) for k, v in params.items()}
     theta = tuple(jax.lax.stop_gradient(jnp.asarray(t)) for t in theta)
-    R0, Rd, L0 = params["R0"], params["Rd"], params["L0"]
-    Rinit = params.get("Rinit_for_Rc", jnp.asarray(8.0))
+    Rd = params["Rd"]
 
     def action_scales(Lz):
         """Mean J_R and J_z of the qDF at fixed Lz (the exponential scales)."""
-        Rc = Rc_from_Lz(Phi_xyz, Lz, Rinit, *theta)
-        scale_R = sigmaR_of_Rc(Rc, R0, params["RsigR"], params["sigmaR0_R0"]) ** 2 / kappa(Phi_xyz, Rc, *theta)
-        scale_z = sigmaz_of_Rc(Rc, R0, params["RsigZ"], params["sigmaz0_R0"]) ** 2 / nu(Phi_xyz, Rc, *theta)
+        Rc = Rc_from_Lz(Phi_xyz, Lz, RC_INIT, *theta)
+        scale_R = sigmaR_of_Rc(Rc, params["RsigR"], params["sigmaR0_R0"]) ** 2 / kappa(Phi_xyz, Rc, *theta)
+        scale_z = sigmaz_of_Rc(Rc, params["RsigZ"], params["sigmaz0_R0"]) ** 2 / nu(Phi_xyz, Rc, *theta)
         # sigma(Rc)^2 overflows float32 for far-off parameters (R0 - Rc >~ 40 RsigR), and an
         # infinite scale makes log_q NaN. Any finite scale is a valid proposal.
         return jnp.minimum(scale_R, 1e8), jnp.minimum(scale_z, 1e8)
 
     if Lz_scale is None:
-        # Match the mean |Lz| of the qDF's |Lz| marginal: int f dJ_R dJ_z = f(0, 0, Lz) * scale_R
-        # * scale_z, summed over both senses of rotation.
+        # Match the mean |Lz| of the qDF. Its |Lz| marginal, (2 pi)^3 int f dJ_R dJ_z summed
+        # over both senses of rotation, is 4 pi Omega Sigma / kappa^2 at R_c(|Lz|): the
+        # exponentials integrate to sigma_R^2 / kappa and sigma_z^2 / nu, and the two rotation
+        # factors add up to 1. The disk mass cancels in the mean.
         vc0 = vcirc(Phi_xyz, R0, *theta)
         Lz_grid = jnp.linspace(0.0, 10.0 * Rd * vc0, 513)[1:]
-        f0 = jax.vmap(lambda L: f_disc_from_params(0.0, 0.0, L, Phi_xyz, theta, params)
-                      + f_disc_from_params(0.0, 0.0, -L, Phi_xyz, theta, params))(Lz_grid)
-        scale_R, scale_z = action_scales(Lz_grid)
-        marginal = f0 * scale_R * scale_z
+        Rc_grid = Rc_from_Lz(Phi_xyz, Lz_grid, RC_INIT, *theta)
+        marginal = (Omega(Phi_xyz, Rc_grid, *theta) * Sigma_exp(Rc_grid, Rd, 1.0)
+                    / kappa(Phi_xyz, Rc_grid, *theta) ** 2)
         Lz_scale = jnp.sum(marginal * Lz_grid) / jnp.sum(marginal) / Lz_shape
         # A marginal that under- or overflows on the whole grid leaves 0/0. Fall back to an
         # exponential disk in a flat rotation curve, whose mean Lz is 2 * Rd * vc.

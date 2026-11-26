@@ -11,13 +11,13 @@ from phoenix.distribution_functions.sampling import (
     exponential_proposal,
 )
 from phoenix.distribution_functions.disk import (
-    f_disc_from_params, qdf_proposal, sigmaR_of_Rc, sigmaz_of_Rc,
+    f_disc_from_params, qdf_proposal, sigmaR_of_Rc, sigmaz_of_Rc, RC_INIT,
 )
 from phoenix.distribution_functions.frequencies import Rc_from_Lz, kappa, nu
 from phoenix.distribution_functions.spheroid import f_double_power_law, double_power_law_proposal
 from phoenix.potentials.potentials import nfw_potential, miyamoto_nagai_potential
 from jax import random, vmap
-from jax.scipy.special import betainc, betaln
+from jax.scipy.special import betainc
 
 
 def _simple_df(jr, jz, lz, Phi_xyz, theta, params):
@@ -297,8 +297,12 @@ def _disk_potential(x, y, z):
 
 
 # Parameters of notebooks/distribution_function_disk.ipynb
-QDF_PARAMS = dict(R0=8.0, Rd=3.0, Sigma0=1000.0, RsigR=6.0, RsigZ=6.0,
-                  sigmaR0_R0=35.0, sigmaz0_R0=20.0, L0=10.0, Rinit_for_Rc=8.0)
+QDF_PARAMS = dict(Rd=3.0, RsigR=6.0, RsigZ=6.0, sigmaR0_R0=35.0, sigmaz0_R0=20.0)
+QDF_MASS = 5e10
+
+
+def _disk_df(jr, jz, jphi, Phi_xyz, theta, params):
+    return f_disc_from_params(jr, jz, jphi, Phi_xyz, theta, params, QDF_MASS)
 
 
 def test_qdf_proposal_is_efficient_and_consistent():
@@ -312,7 +316,7 @@ def test_qdf_proposal_is_efficient_and_consistent():
         assert np.all(np.isfinite(np.asarray(log_q)))
         assert np.all(np.asarray(cand[:, :2]) > 0.0)
         cand, w = sample_df_importance(
-            df=f_disc_from_params, key=random.PRNGKey(3), params=QDF_PARAMS,
+            df=_disk_df, key=random.PRNGKey(3), params=QDF_PARAMS,
             Phi_xyz=_disk_potential, theta=(), n_candidates=n, proposal=proposal)
         assert float(effective_sample_size(w)) / n > 0.5
         means.append(float(jnp.sum(w * cand[:, 2]) / jnp.sum(w)))
@@ -320,17 +324,18 @@ def test_qdf_proposal_is_efficient_and_consistent():
 
 
 def test_qdf_proposal_samples_the_retrograde_orbits():
-    """The qDF gives orbits with J_phi < 0 the weight (1 - tanh(|J_phi| / L0)) / 2. With a
-    large L0 they hold a few per cent of the disk mass, and the importance-sampled share must
-    match a quadrature of the qDF's L_z marginal f(0, 0, L_z) sigma_R^2 / kappa sigma_z^2 / nu.
-    A proposal without retrograde orbits gives 0."""
-    p = dict(QDF_PARAMS, L0=200.0)
+    """The qDF gives orbits with J_phi < 0 the weight (1 - tanh(|J_phi| / L0)) / 2. They live at
+    |J_phi| <~ L0, in the very centre, so in a compact disk (Rd = 0.5 kpc) they hold a few per
+    cent of the disk mass, and the importance-sampled share must match a quadrature of the
+    qDF's L_z marginal f(0, 0, L_z) sigma_R^2 / kappa sigma_z^2 / nu. A proposal without
+    retrograde orbits gives 0."""
+    p = dict(QDF_PARAMS, Rd=0.5)
 
     def lz_marginal(L):
-        Rc = Rc_from_Lz(_disk_potential, jnp.abs(L), p["Rinit_for_Rc"])
-        sR = sigmaR_of_Rc(Rc, p["R0"], p["RsigR"], p["sigmaR0_R0"])
-        sZ = sigmaz_of_Rc(Rc, p["R0"], p["RsigZ"], p["sigmaz0_R0"])
-        return (f_disc_from_params(0.0, 0.0, L, _disk_potential, (), p)
+        Rc = Rc_from_Lz(_disk_potential, jnp.abs(L), RC_INIT)
+        sR = sigmaR_of_Rc(Rc, p["RsigR"], p["sigmaR0_R0"])
+        sZ = sigmaz_of_Rc(Rc, p["RsigZ"], p["sigmaz0_R0"])
+        return (_disk_df(0.0, 0.0, L, _disk_potential, (), p)
                 * sR**2 / kappa(_disk_potential, Rc) * sZ**2 / nu(_disk_potential, Rc))
 
     L = jnp.logspace(-3, 4.5, 4000)
@@ -339,10 +344,12 @@ def test_qdf_proposal_samples_the_retrograde_orbits():
     expected = np.trapezoid(ret, L) / (np.trapezoid(ret, L) + np.trapezoid(pro, L))
     assert 0.01 < expected < 0.1, expected
 
+    # The compact disk lives in the rising part of the rotation curve, where its |L_z|
+    # marginal is closer to an exponential than to the default Gamma(2)
     n = 100_000
     cand, w = sample_df_importance(
-        df=f_disc_from_params, key=random.PRNGKey(6), params=p, Phi_xyz=_disk_potential,
-        theta=(), n_candidates=n, proposal=qdf_proposal(_disk_potential, (), p))
+        df=_disk_df, key=random.PRNGKey(6), params=p, Phi_xyz=_disk_potential,
+        theta=(), n_candidates=n, proposal=qdf_proposal(_disk_potential, (), p, Lz_shape=1.0))
     retro = np.asarray(cand[:, 2] < 0.0)
     got = float(jnp.sum(jnp.where(retro, w, 0.0)) / jnp.sum(w))
     assert retro.sum() > 1000
@@ -359,7 +366,7 @@ def test_qdf_proposal_gradient_matches_finite_difference():
     def mean_Lz(Rd):
         p = dict(QDF_PARAMS, Rd=Rd)
         cand, w = sample_df_importance(
-            df=f_disc_from_params, key=random.PRNGKey(4), params=p,
+            df=_disk_df, key=random.PRNGKey(4), params=p,
             Phi_xyz=_disk_potential, theta=(), n_candidates=20_000, proposal=proposal)
         return jnp.sum(w * cand[:, 2]) / jnp.sum(w)
 
@@ -372,13 +379,15 @@ def test_qdf_proposal_gradient_matches_finite_difference():
 # ==============================================================================
 # spheroid.double_power_law_proposal
 # ==============================================================================
+DPL_MASS = 1e10
+
+
 def _spheroid_df(jr, jz, jphi, Phi_xyz, theta, params):
-    return f_double_power_law(jr, jz, jphi, params)
+    return f_double_power_law(jr, jz, jphi, params, DPL_MASS)
 
 
 # Parameters of notebooks/distribution_function_bulge.ipynb
-DPL_PARAMS = dict(N0_spheroid=1e10, J0_spheroid=100.0, Gamma_spheroid=1.5,
-                  Beta_spheroid=4.5, eta_spheroid=1.0)
+DPL_PARAMS = dict(J0_spheroid=100.0, Gamma_spheroid=1.5, Beta_spheroid=4.5, eta_spheroid=1.0)
 
 
 @pytest.mark.parametrize("update", [
@@ -387,16 +396,13 @@ DPL_PARAMS = dict(N0_spheroid=1e10, J0_spheroid=100.0, Gamma_spheroid=1.5,
     dict(Gamma_spheroid=2.5, Beta_spheroid=3.5, eta_spheroid=0.5),
 ])
 def test_double_power_law_proposal_is_exactly_proportional_to_the_df(update):
-    """f/q must equal the DF's total mass in the octant J_phi >= 0 for every candidate,
-    N0 B(a, b) / (2 eta (2 pi)^3) with a = (3 - Gamma)/eta and b = (Beta - 3)/eta, so
-    every candidate gets the same weight."""
+    """f/q must equal the integral of f over the octant J_phi >= 0 for every candidate,
+    M / (2 (2 pi)^3) for a DF of mass M, so every candidate gets the same weight."""
     p = dict(DPL_PARAMS, **update)
     cand, log_q = double_power_law_proposal(p)(random.PRNGKey(0), 20_000)
     assert np.all(np.asarray(cand) >= 0.0)
-    f = f_double_power_law(cand[:, 0], cand[:, 1], cand[:, 2], p)
-    eta = p["eta_spheroid"]
-    a, b = (3.0 - p["Gamma_spheroid"]) / eta, (p["Beta_spheroid"] - 3.0) / eta
-    mass = p["N0_spheroid"] * float(jnp.exp(betaln(a, b))) / (2.0 * eta * (2.0 * np.pi) ** 3)
+    f = f_double_power_law(cand[:, 0], cand[:, 1], cand[:, 2], p, DPL_MASS)
+    mass = DPL_MASS / (2.0 * (2.0 * np.pi) ** 3)
     np.testing.assert_allclose(np.asarray(f / jnp.exp(log_q)), mass, rtol=1e-4)
 
 
@@ -416,8 +422,7 @@ def test_double_power_law_proposal_samples_its_own_density():
 def test_double_power_law_proposal_falls_back_without_finite_mass():
     """For Beta <= 3 (e.g. a fit started outside the bounds) there is no beta-prime law;
     the exponential fallback must still give finite candidates and usable weights."""
-    p = dict(N0_spheroid=1e9, J0_spheroid=10.0, Gamma_spheroid=0.15,
-             Beta_spheroid=0.45, eta_spheroid=0.1)
+    p = dict(J0_spheroid=10.0, Gamma_spheroid=0.15, Beta_spheroid=0.45, eta_spheroid=0.1)
     proposal = double_power_law_proposal(p)
     cand, log_q = proposal(random.PRNGKey(2), 5_000)
     assert np.all(np.isfinite(np.asarray(cand))) and np.all(np.isfinite(np.asarray(log_q)))

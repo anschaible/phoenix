@@ -61,28 +61,22 @@ DEFAULT_PARAM_BOUNDS = {
         'M_bulge': (1e7, 5e11), 'a_bulge': (0.05, 10.0),
     },
     'disk': {
-        'R0': (1.0, 30.0), 'Rd': (0.5, 20.0), 'Sigma0': (1.0, 1e5),
+        'Rd': (0.5, 20.0),
         'RsigR': (0.5, 30.0), 'RsigZ': (0.5, 30.0),
         'sigmaR0_R0': (1.0, 300.0), 'sigmaz0_R0': (1.0, 300.0),
-        'L0': (0.5, 200.0), 'Rinit_for_Rc': (1.0, 30.0),
     },
     'bulge': {
-        'N0_spheroid': (1e6, 1e13), 'J0_spheroid': (1.0, 2000.0),
+        'J0_spheroid': (1.0, 2000.0),
         'Gamma_spheroid': (0.0, 2.8), 'Beta_spheroid': (3.2, 12.0),
         'eta_spheroid': (0.3, 5.0),
     },
 }
 
 
-# Parameters the maps cannot constrain, held fixed by default in `fit` and `fit_vi`:
-# - Sigma0 and N0_spheroid: the tracer weights are normalised to M_disk and M_bulge, so the
-#   DF amplitudes cancel exactly;
-# - R0: it only enters as sigmaR0_R0 * exp(R0 / RsigR), sigmaz0_R0 * exp(R0 / RsigZ) and
-#   Sigma0 * exp(R0 / Rd), so it is exactly degenerate with the dispersion amplitudes;
-# - L0: it only sets the share of retrograde disk orbits, which live at |J_phi| <~ L0 in the
-#   very centre (0.09% of the toy galaxy's disk mass at L0 = 10), so the maps barely see it;
-# - Rinit_for_Rc: the starting radius of the R_c(L_z) Newton solve, not a physical parameter.
-DEFAULT_FROZEN_PARAMS = ('R0', 'Sigma0', 'N0_spheroid', 'L0', 'Rinit_for_Rc')
+# Parameters held fixed by default in `fit` and `fit_vi`: none. The DFs have no redundant
+# parameters: their amplitudes follow from M_disk and M_bulge, and the disk DF's reference
+# radius R0 and retrograde scale L0 are constants of the model (`disk.R0`, `disk.L0`).
+DEFAULT_FROZEN_PARAMS = ()
 
 
 def resolve_param_bounds(mapper, param_bounds: dict = None) -> dict:
@@ -656,13 +650,10 @@ def fit(
             `obs_bandwidth` — the data carries no information on finer scales.
         frozen_params (tuple, optional): Names of parameters to hold at their
             initial values (their gradients are zeroed). Default `DEFAULT_FROZEN_PARAMS`,
-            the parameters the observables cannot constrain: because the tracer weights
-            are renormalized (`w / sum(w) * M_disk`), the DF amplitudes `Sigma0` and
-            `N0_spheroid` cancel exactly; `R0` is exactly degenerate with the dispersion
-            amplitudes; `L0` only sets the share of retrograde orbits at the very centre,
-            which the maps barely see; `Rinit_for_Rc` is the start of a root solve.
-            Fitting them only lets them drift to their bounds and inflates any
-            parameter-recovery metric. Pass () to fit every parameter.
+            empty: the DFs have no redundant parameters (their amplitudes follow from
+            M_disk and M_bulge, and the disk DF's R0 and L0 are constants of the model).
+            Freeze parameters the data barely constrain, or that sit on the edge of their
+            bounds, so they do not drift.
         reg_weight (float, optional): Weight of a Tikhonov (ridge) prior in log-space,
             `reg_weight * mean((log p - log p_ref)**2)`, pulling the parameters toward
             `reg_center_log`. This is a MAP prior and is mainly useful on real data:

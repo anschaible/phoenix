@@ -67,17 +67,15 @@ def pot_params():
 @pytest.fixture
 def disk_df_params():
     return {
-        'R0': 8.0, 'Rd': 3.0, 'Sigma0': 1000.0,
-        'RsigR': 6.0, 'RsigZ': 6.0,
+        'Rd': 3.0, 'RsigR': 6.0, 'RsigZ': 6.0,
         'sigmaR0_R0': 35.0, 'sigmaz0_R0': 20.0,
-        'L0': 10.0, 'Rinit_for_Rc': 8.0,
     }
 
 
 @pytest.fixture
 def bulge_df_params():
     return {
-        'N0_spheroid': 1e10, 'J0_spheroid': 100.0,
+        'J0_spheroid': 100.0,
         'Gamma_spheroid': 1.5, 'Beta_spheroid': 4.5, 'eta_spheroid': 1.0,
     }
 

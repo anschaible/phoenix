@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from phoenix.distribution_functions.disk import f_disc_from_params
 from phoenix.distribution_functions.spheroid import f_double_power_law
 from phoenix.distribution_functions.sampling import effective_sample_size
 from phoenix.optimization.observables import (
@@ -17,6 +18,7 @@ from phoenix.optimization.observables import (
     NETWORK_J_MAX,
     truncate_to_network_range,
     apply_mass_to_light,
+    disk_df_wrapper,
     spheroid_df_wrapper,
     sample_and_map_particles,
     project_to_sky,
@@ -66,20 +68,33 @@ class _RecordingMapper:
 
 
 # ==============================================================================
-# spheroid_df_wrapper
+# disk_df_wrapper, spheroid_df_wrapper
 # ==============================================================================
+def test_disk_df_wrapper_matches_the_qdf(pot_params, disk_df_params):
+    """The wrapper only hands over the mass; the qDF is proportional to it."""
+    from phoenix.potentials.combined import galaxy_potential
+    Phi = galaxy_potential(pot_params)
+    Jr, Jz, Jphi = jnp.array([10.0, 3.0]), jnp.array([5.0, 1.0]), jnp.array([800.0, -20.0])
+    got = disk_df_wrapper(5e10)(Jr, Jz, Jphi, Phi, (), disk_df_params)
+    expected = f_disc_from_params(Jr, Jz, Jphi, Phi, (), disk_df_params, 5e10)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(expected))
+    half = disk_df_wrapper(2.5e10)(Jr, Jz, Jphi, Phi, (), disk_df_params)
+    np.testing.assert_allclose(np.asarray(half), 0.5 * np.asarray(expected), rtol=1e-6)
+
+
 def test_spheroid_df_wrapper_matches_double_power_law(bulge_df_params):
-    """The wrapper only exists to add the (unused) potential arguments."""
+    """The wrapper only hands over the mass and adds the (unused) potential arguments."""
     Jr, Jz, Jphi = 10.0, 20.0, 300.0
-    got = spheroid_df_wrapper(Jr, Jz, Jphi, None, (), bulge_df_params)
-    expected = f_double_power_law(Jr, Jz, Jphi, bulge_df_params)
+    got = spheroid_df_wrapper(1e10)(Jr, Jz, Jphi, None, (), bulge_df_params)
+    expected = f_double_power_law(Jr, Jz, Jphi, bulge_df_params, 1e10)
     np.testing.assert_allclose(np.asarray(got), np.asarray(expected))
 
 
 def test_spheroid_df_wrapper_ignores_potential_and_theta(bulge_df_params):
     """The spheroid DF depends on the actions alone, so Phi/theta must not matter."""
-    a = spheroid_df_wrapper(5.0, 5.0, 50.0, None, (), bulge_df_params)
-    b = spheroid_df_wrapper(5.0, 5.0, 50.0, lambda x, y, z: 1.0, (1.0, 2.0), bulge_df_params)
+    df = spheroid_df_wrapper(1e10)
+    a = df(5.0, 5.0, 50.0, None, (), bulge_df_params)
+    b = df(5.0, 5.0, 50.0, lambda x, y, z: 1.0, (1.0, 2.0), bulge_df_params)
     np.testing.assert_allclose(np.asarray(a), np.asarray(b))
 
 

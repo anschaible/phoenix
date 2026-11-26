@@ -179,12 +179,13 @@ def agama_population(pot_params, disk_df_params, bulge_df_params, N_disk=100_000
     disk = {k: jnp.asarray(v) for k, v in disk_df_params.items()}
     bulge = {k: jnp.asarray(v) for k, v in bulge_df_params.items()}
 
-    f_disk = jax.jit(lambda J: f_disc_from_params(J[:, 0], J[:, 1], J[:, 2], Phi, (), disk))
+    f_disk = jax.jit(lambda J: f_disc_from_params(J[:, 0], J[:, 1], J[:, 2], Phi, (), disk,
+                                                  pot_params["M_disk"]))
 
     @jax.jit
     def f_bulge(J):
         rot = jnp.where(J[:, 2] >= 0.0, 2.0 * spheroid_corotation, 2.0 * (1.0 - spheroid_corotation))
-        return f_double_power_law(J[:, 0], J[:, 1], J[:, 2], bulge) * rot
+        return f_double_power_law(J[:, 0], J[:, 1], J[:, 2], bulge, pot_params["M_bulge"]) * rot
 
     np.random.seed(seed)
     parts, weights = [], []

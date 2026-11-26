@@ -42,10 +42,10 @@ from phoenix.optimization.pipeline import make_observation, fit
 mapper = PhoenixMapper()
 pot = {"M_halo": 1e12, "a_halo": 20.0, "M_disk": 5e10, "a_disk": 3.0, "b_disk": 0.3,
        "M_bulge": 1e10, "a_bulge": 1.0}
-disk = {"R0": 8.0, "Rd": 3.0, "Sigma0": 1000.0, "RsigR": 6.0, "RsigZ": 6.0,
-        "sigmaR0_R0": 35.0, "sigmaz0_R0": 20.0, "L0": 10.0, "Rinit_for_Rc": 8.0}
-bulge = {"N0_spheroid": 1e10, "J0_spheroid": 100.0, "Gamma_spheroid": 1.5,
-         "Beta_spheroid": 4.5, "eta_spheroid": 1.0}
+disk = {"Rd": 3.0, "RsigR": 6.0, "RsigZ": 6.0,
+        "sigmaR0_R0": 35.0, "sigmaz0_R0": 20.0}       # Sigma0 follows from M_disk
+bulge = {"J0_spheroid": 100.0, "Gamma_spheroid": 1.5, "Beta_spheroid": 4.5,
+         "eta_spheroid": 1.0}                         # N0 follows from M_bulge
 
 obs = make_observation(mapper, pot, disk, bulge, N_disk=20_000, N_bulge=20_000, grid_size=20)
 start = {k: 1.2 * v for k, v in pot.items()}          # a guess 20% off
@@ -103,9 +103,19 @@ The potentials of the training set are drawn log-uniformly in a box
 - Units: kpc, km/s, Msun; G = 4.30091727e-6 kpc (km/s)^2 / Msun, as in Agama.
 - `M_halo` is the NFW mass parameter 4 pi rho_s a^3 (Agama's convention), not a virial mass:
   M_200 = M_halo [ln(1 + c) - c / (1 + c)].
-- The tracer weights are normalised to M_disk and M_bulge, so the DF amplitudes `Sigma0` and
-  `N0_spheroid` do not matter; `R0` is degenerate with the dispersion amplitudes. Fits hold
-  these (and `L0`, `Rinit_for_Rc`) fixed by default (`pipeline.DEFAULT_FROZEN_PARAMS`).
+- The bulge DF is normalised to the bulge mass of the potential: its amplitude is
+  N0 = eta M_bulge / B((3 - Gamma) / eta, (Beta - 3) / eta), with B the Euler beta function
+  (`spheroid.double_power_law_N0`), so the DF is determined by `J0_spheroid`,
+  `Gamma_spheroid`, `Beta_spheroid` and `eta_spheroid`.
+- The disk DF is normalised to the disk mass of the potential: its surface density is
+  Sigma(R_c) = M_disk exp(-R_c / Rd) / (2 pi Rd^2) (`disk.Sigma_exp`), so the DF is determined
+  by `Rd`, `RsigR`, `RsigZ`, `sigmaR0_R0` and `sigmaz0_R0` (`disk.DISK_DF_PARAMS`). The
+  dispersions are quoted at the fixed reference radius R0 = 8 kpc (moving it would only
+  rescale them), and counter-rotating orbits are suppressed with the fixed L0 = 10 kpc km/s
+  (`disk.R0`, `disk.L0`).
+- The DFs thus have no redundant parameters, and fits hold none fixed by default
+  (`pipeline.DEFAULT_FROZEN_PARAMS` is empty). The tracer weights are normalised to M_disk
+  and M_bulge.
 - Self-consistency is a soft penalty: the potential is a parametric family, so the density of
   the DF-sampled tracers can match the density sourcing the baryonic potential only
   approximately (~0.1 dex at best for an exponential disk against a Miyamoto-Nagai disk).
