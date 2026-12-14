@@ -28,6 +28,7 @@ from phoenix.optimization.pipeline import (
     fit_multistart,
     fit_vi,
     log_bounds_tree,
+    log_mass_to_light,
     log_to_params,
     make_loss_fn,
     make_observation,
@@ -1016,6 +1017,55 @@ def test_fit_vi_builds_every_likelihood_from_the_initial_proposals(fake_mapper, 
         assert proposal_pot == start and proposal_disk == disk and proposal_bulge == bulge
 
 
+VI_KW = dict(N_disk=100, N_bulge=50, grid_size=8, prng_seed=5, n_mc=1, n_posterior_samples=10)
+
+
+def test_fit_vi_error_maps_equal_to_the_noise_levels_change_nothing(fake_mapper, all_params, obs_maps):
+    """Per-pixel errors replace the three constant noise levels; maps holding those levels
+    (and inf outside the footprint, which never enters) give the same posterior."""
+    pot, disk, bulge = all_params
+    start = dict(pot, M_disk=1.1 * pot['M_disk'])
+    shape = np.shape(obs_maps['mass'])
+    outside = np.zeros(shape, bool)
+    outside[0, 0] = True
+    maps = {k: np.where(outside, np.inf, v) for k, v in
+            (('mass', 0.05), ('v_rot', 10.0), ('sigma', 10.0))}
+    kw = dict(VI_KW, n_steps=3, precondition=False, extra_mask=outside)
+    plain = fit_vi(fake_mapper, obs_maps, start, disk, bulge, **kw)
+    with_maps = fit_vi(fake_mapper, obs_maps, start, disk, bulge, error_maps=maps, **kw)
+    np.testing.assert_allclose(with_maps['mu_log'], plain['mu_log'], rtol=1e-6)
+    np.testing.assert_allclose(with_maps['cov_log'], plain['cov_log'], rtol=1e-5, atol=1e-12)
+    doubled = fit_vi(fake_mapper, obs_maps, start, disk, bulge,
+                     error_maps={k: 2.0 * v for k, v in maps.items()}, **kw)
+    assert not np.allclose(doubled['elbo_hist'], plain['elbo_hist'])
+
+
+def test_fit_vi_takes_the_poisson_prior_in_one_form_only(fake_mapper, all_params, obs_maps):
+    pot, disk, bulge = all_params
+    with pytest.raises(ValueError):
+        fit_vi(fake_mapper, obs_maps, pot, disk, bulge, poisson_tol=0.1, poisson_weight=10.0,
+               n_steps=1, precondition=False, **VI_KW)
+
+
+def test_fit_vi_whitens_with_a_full_covariance(fake_mapper, all_params, obs_maps):
+    """With `precondition_cov`, the variational Gaussian starts as init_post_std^2 times that
+    covariance (reordered to the free parameters), so a run without steps returns it."""
+    pot, disk, bulge = all_params
+    frozen = ('a_bulge', 'Gamma_spheroid', 'eta_spheroid')
+    names = [k for g in (pot, disk, bulge) for k in g if k not in frozen][::-1]
+    rng = np.random.default_rng(1)
+    a = rng.normal(size=(len(names), len(names)))
+    cov = 1e-3 * (a @ a.T + len(names) * np.eye(len(names)))
+    res = fit_vi(fake_mapper, obs_maps, pot, disk, bulge, frozen_params=frozen, n_steps=0,
+                 init_post_std=0.5, precondition_cov=(names, cov), **VI_KW)
+    order = [names.index(k) for k in res['labels']]
+    np.testing.assert_allclose(res['cov_log'], 0.25 * cov[np.ix_(order, order)], rtol=1e-5, atol=1e-9)
+    np.testing.assert_allclose(res['precond_scale'], np.sqrt(np.diag(cov))[order], rtol=1e-6)
+    with pytest.raises(ValueError):
+        fit_vi(fake_mapper, obs_maps, pot, disk, bulge, frozen_params=frozen, n_steps=0,
+               precondition_cov=(names[1:], cov[1:, 1:]), **VI_KW)
+
+
 # ==============================================================================
 # error maps, default frozen parameters, training-box bounds
 # ==============================================================================
@@ -1050,6 +1100,54 @@ def test_error_maps_ignore_unobserved_pixels():
     out = data_fit_loss(model, obs, mass_floor=0.0, mask=mask, error_maps=err)
     assert all(np.isfinite(float(t)) for t in out)
     np.testing.assert_allclose(float(out[1]), (10.0 / 5.0) ** 2, rtol=1e-6)
+
+
+def test_free_mass_to_light_compares_only_the_shape_of_the_first_map():
+    """A light map of unknown mass-to-light ratio: the mass term does not depend on its units,
+    and it is the chi^2 of the log residuals after removing their inverse-variance weighted mean,
+    which `log_mass_to_light` returns."""
+    rng = np.random.default_rng(2)
+    shape = (6, 6)
+    model = {'mass': jnp.asarray(rng.uniform(1e8, 1e9, shape)), 'v_rot': jnp.zeros(shape),
+             'sigma': jnp.full(shape, 50.0)}
+    light = dict(model, mass=model['mass'] * 10 ** rng.normal(0.0, 0.05, shape) / 3.0)
+    err = {'mass': jnp.asarray(rng.uniform(0.02, 0.1, shape))}
+    kw = dict(mass_floor=0.0, error_maps=err)
+    shape_only = data_fit_loss(model, light, free_mass_to_light=True, **kw)[0]
+    other_units = data_fit_loss(model, dict(light, mass=light['mass'] * 1e-7), free_mass_to_light=True, **kw)[0]
+    np.testing.assert_allclose(float(other_units), float(shape_only), rtol=1e-3)
+
+    r = np.log10(np.asarray(model['mass'], float) / np.asarray(light['mass'], float))
+    ivar = 1.0 / np.asarray(err['mass'], float) ** 2
+    offset = np.sum(ivar * r) / np.sum(ivar)
+    np.testing.assert_allclose(float(log_mass_to_light(model, light, **kw)), offset, rtol=1e-4)
+    np.testing.assert_allclose(float(shape_only), np.mean((r - offset) ** 2 * ivar), rtol=1e-3)
+    assert float(data_fit_loss(model, light, **kw)[0]) > 10 * float(shape_only)
+
+
+def test_fit_and_fit_vi_with_a_free_mass_to_light_ignore_the_units_of_the_light_map(
+        fake_mapper, all_params, obs_maps):
+    """Dividing the observed first map by any constant changes neither the fit nor the posterior
+    when its mass-to-light ratio is free (pixels are selected by an explicit mask, and the floor
+    inside the logarithm is negligible for both maps)."""
+    pot, disk, bulge = all_params
+    start = dict(pot, M_disk=1.2 * pot['M_disk'])
+    faint = np.asarray(obs_maps['mass']) < 1e-3 * float(np.max(obs_maps['mass']))
+    light = dict(obs_maps, mass=obs_maps['mass'] / 2.5e3)
+    kw = dict(free_mass_to_light=True, mass_floor=1e-12, extra_mask=faint)
+    fits = [fit(fake_mapper, maps, start, disk, bulge, **_fit_kwargs(**kw, loss_weights=(1.0, 1.0, 1.0, 0.0)))
+            for maps in (obs_maps, light)]
+    np.testing.assert_allclose(fits[1]['history']['loss'], fits[0]['history']['loss'], rtol=1e-4)
+    np.testing.assert_allclose(float(fits[1]['pot_params']['M_disk']), float(fits[0]['pot_params']['M_disk']),
+                               rtol=1e-5)
+    absolute = fit(fake_mapper, light, start, disk, bulge,
+                   **_fit_kwargs(mass_floor=1e-12, extra_mask=faint, loss_weights=(1.0, 1.0, 1.0, 0.0)))
+    assert absolute['history']['mass_loss'][0] > 10 * fits[0]['history']['mass_loss'][0]
+
+    vi_kw = dict(VI_KW, n_steps=3, precondition=False, **kw)
+    posteriors = [fit_vi(fake_mapper, maps, start, disk, bulge, **vi_kw) for maps in (obs_maps, light)]
+    np.testing.assert_allclose(posteriors[1]['elbo_hist'], posteriors[0]['elbo_hist'], rtol=1e-4)
+    np.testing.assert_allclose(posteriors[1]['mu_log'], posteriors[0]['mu_log'], rtol=1e-5)
 
 
 def test_observational_errors_follow_photon_statistics():

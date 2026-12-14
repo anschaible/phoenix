@@ -261,8 +261,41 @@ from jax.flatten_util import ravel_pytree
 # ==============================================================================
 # LOSS: DATA FIT + DYNAMICAL SELF-CONSISTENCY (POISSON EQUATION)
 # ==============================================================================
+def log_mass_to_light(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, mask=None,
+                      error_maps: dict = None, weights=None):
+    """
+    The constant log offset between a model's first map and the observed one, log10 Upsilon:
+    the observed map times 10**offset matches the model best. When the observation is light in
+    arbitrary units and the model is mass, this is the mass-to-light ratio in those units.
+
+    It is the mean of log10(model) - log10(observed) over the observed pixels, each weighted by
+    its inverse variance 1 / error_maps['mass']^2 (and by `weights`, if given), which is the
+    offset that minimises the chi^2 of the first map. `data_fit_loss(free_mass_to_light=True)`
+    removes it.
+
+    Args:
+        model_maps, obs_maps (dict): Maps with a 'mass' key (model mass, observed light).
+        mass_floor (float): Added to both maps inside the logarithm, as in `data_fit_loss`.
+        mask (Array, optional): Observed pixels; default: obs_maps['mass'] > mass_floor.
+        error_maps (dict, optional): 'mass' holds the per-pixel errors in dex; default 1.
+        weights (Array, optional): Extra per-pixel weights.
+
+    Returns:
+        Array: The offset in dex (0 for an empty mask).
+    """
+    if mask is None:
+        mask = obs_maps['mass'] > mass_floor
+    w = jnp.where(mask, 1.0 if weights is None else weights, 0.0)
+    err = jnp.where(mask, (error_maps or {}).get('mass', 1.0), 1.0)
+    ivar = w / err**2
+    log_ratio = (jnp.log10(model_maps['mass'] + mass_floor)
+                 - jnp.log10(obs_maps['mass'] + mass_floor))
+    return jnp.sum(ivar * log_ratio) / jnp.maximum(jnp.sum(ivar), 1e-30)
+
+
 def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, mask=None,
-                  pixel_weights=None, weight_mass: bool = False, error_maps: dict = None):
+                  pixel_weights=None, weight_mass: bool = False, error_maps: dict = None,
+                  free_mass_to_light: bool = False):
     """
     Computes the Mean Squared Error (MSE) between the model and observation maps.
     
@@ -294,6 +327,13 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
             missing. The residuals are then divided by them, so each loss is a mean chi^2,
             as for a real observation with error maps. Without them (default) the residuals
             are scaled by the fixed values 1 dex, 200 km/s and 100 km/s.
+        free_mass_to_light (bool, optional): The first observed map is light of an unknown,
+            constant mass-to-light ratio (e.g. a surface brightness in instrument units): the
+            constant log offset between model and data that fits best (`log_mass_to_light`)
+            is removed from the residuals, so only the SHAPE of the map is compared and the
+            masses are left to the kinematics. For a Gaussian likelihood with a flat prior on
+            log Upsilon this profile equals the marginal likelihood up to a constant. Default
+            False: the first map is compared in absolute terms, as a mass map.
 
     Returns:
         tuple: (mass_loss, vrot_loss, sigma_loss)
@@ -317,7 +357,12 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
 
     # Log-space mass loss (masked mean: sum over detected pixels / #detected pixels)
     log_mass_res = (jnp.log10(model_maps['mass'] + mass_floor)
-                    - jnp.log10(obs_maps['mass'] + mass_floor)) / scale_m
+                    - jnp.log10(obs_maps['mass'] + mass_floor))
+    if free_mass_to_light:
+        log_mass_res = log_mass_res - log_mass_to_light(
+            model_maps, obs_maps, mass_floor=mass_floor, mask=mask, error_maps=error_maps,
+            weights=w_m)
+    log_mass_res = log_mass_res / scale_m
     mass_loss = jnp.sum(w_m * log_mass_res**2) / n_m
 
     # Normalized linear-space kinematic losses (default scales: 200 km/s and 100 km/s)
@@ -390,6 +435,7 @@ def make_loss_fn(
     extra_mask=None,
     ml_ratios=None,
     error_maps: dict = None,
+    free_mass_to_light: bool = False,
 ):
     """
     Builds a JAX-compatible, deterministic loss function closure for optimization.
@@ -450,6 +496,8 @@ def make_loss_fn(
         error_maps (dict, optional): Per-pixel uncertainties of `obs_maps` ('mass' in dex,
             'v_rot' and 'sigma' in km/s); the data terms become mean chi^2 values. See
             `data_fit_loss`.
+        free_mass_to_light (bool, optional): Compare only the shape of the first map: for an
+            observed light map of unknown mass-to-light ratio. See `data_fit_loss`.
 
     Returns:
         Callable: A function `loss_fn(params_log, soft_bin_h=None, proposal_log=None)`
@@ -515,7 +563,8 @@ def make_loss_fn(
 
         mass_loss, vrot_loss, sigma_loss = data_fit_loss(
             model_maps, target_maps, mass_floor=mass_floor, mask=data_mask,
-            pixel_weights=pixel_weights, weight_mass=weight_mass, error_maps=error_maps)
+            pixel_weights=pixel_weights, weight_mass=weight_mass, error_maps=error_maps,
+            free_mass_to_light=free_mass_to_light)
         
         # 2. Physical Self-Consistency (Poisson Penalty)
         # Compared against the BARYONIC potential: the tracers carry M_disk + M_bulge,
@@ -603,6 +652,7 @@ def fit(
     mass_floor: float = 1e-3,
     proposal_refresh: int = None,
     error_maps: dict = None,
+    free_mass_to_light: bool = False,
 ):
     """
     Fits the gravitational potential and distribution function parameters to
@@ -710,6 +760,10 @@ def fit(
         error_maps (dict, optional): Per-pixel uncertainties of `obs_maps` ('mass' in dex,
             'v_rot' and 'sigma' in km/s), forwarded to `make_loss_fn`: the data terms
             become mean chi^2 values.
+        free_mass_to_light (bool, optional): The first observed map is light of an unknown,
+            constant mass-to-light ratio; only its shape is fitted. Forwarded to
+            `make_loss_fn`; see `data_fit_loss`. The ratio of a result follows from
+            `log_mass_to_light`.
 
     Returns:
         dict: The final optimized parameters and full training history:
@@ -736,6 +790,7 @@ def fit(
         reg_weight=reg_weight, reg_center_log=reg_center_log,
         pixel_weights=pixel_weights, weight_mass=weight_mass, extra_mask=extra_mask,
         ml_ratios=ml_ratios, mass_floor=mass_floor, error_maps=error_maps,
+        free_mass_to_light=free_mass_to_light,
     )
 
     # 2. Setup KDE Bandwidth Annealing Schedule
@@ -1159,13 +1214,17 @@ def fit_vi(
     noise_mass_dex: float = 0.05,
     noise_v: float = 10.0,
     noise_sigma: float = 10.0,
+    error_maps: dict = None,
+    free_mass_to_light: bool = False,
     poisson_tol: float = None,
+    poisson_weight: float = None,
     poisson_kwargs: dict = None,
     prior_log_std: float = 2.0,
     prior_center_log: dict = None,
     frozen_params: tuple = DEFAULT_FROZEN_PARAMS,
     full_rank: bool = True,
     precondition: bool = True,
+    precondition_cov: tuple = None,
     mc_remat: bool = True,
     precond_delta: float = 0.01,
     init_post_std: float = 0.3,
@@ -1202,11 +1261,17 @@ def fit_vi(
             sigma : (model - obs) / noise_sigma                    [km/s]
         log L = -0.5 * sum_pixels chi2. Unlike `data_fit_loss` these are SUMS, not
         means: a mean is not a log-likelihood, and dividing by the pixel count would
-        make the posterior width independent of how much data there is.
+        make the posterior width independent of how much data there is. With
+        `error_maps` the per-pixel errors replace the three constant noise levels, as
+        in `fit`, so -2 log L is the chi^2 that `fit` minimizes (times the number of
+        observed pixels).
       - A broad Gaussian prior on `u` centred at `prior_center_log` (default: the
         initial guess), width `prior_log_std`. Parameters the data cannot constrain
         return this prior instead of running off to their bounds.
-      - Optionally the Poisson self-consistency term as an additional log-prior,
+      - Optionally the Poisson self-consistency term as an additional log-prior, either
+        `-0.5 * poisson_weight * penalty`, the prior of `fit`'s objective
+        (`poisson_weight` = n_P / tau^2 for a tolerance of tau dex per penalty pixel,
+        i.e. `fit`'s fourth loss weight times the number of observed pixels), or
         `-0.5 * (penalty / poisson_tol)**2` -- "the model is believed to be
         self-consistent to within `poisson_tol`". `None` (default) switches it off.
 
@@ -1235,6 +1300,15 @@ def fit_vi(
     `u = u_init + s * z`, where every direction has posterior width of order 1.
     The returned mean and covariance are transformed back to log-space.
 
+    A diagonal scale cannot undo the strong correlations of this model (halo mass and
+    scale radius, disk thickness and vertical dispersion), and a full-rank Cholesky
+    factor learns them only slowly from stochastic gradients: a run that has not
+    converged reports widths between the conditional and the marginal ones.
+    `precondition_cov` whitens with a full covariance instead, `u = u_init + C z` with
+    `C C^T` the given covariance, e.g. the Laplace covariance `(2/n) H^-1` of `fit`'s
+    objective at the best fit. VI then starts from (with `init_post_std=1`) and corrects
+    that Gaussian approximation, and the optimizer moves along its principal axes.
+
     Notes
     -----
     The DF-sampling PRNG seed is fixed for the whole run (common random numbers), and
@@ -1254,8 +1328,23 @@ def fit_vi(
             information, so their "posterior" is exactly the prior, and including them
             only adds meaningless panels to a corner plot and ill-conditioned dimensions
             to the covariance.
+        error_maps (dict, optional): Per-pixel 1-sigma errors of `obs_maps` ('mass' in
+            dex, 'v_rot' and 'sigma' in km/s), as `fit` takes them; a missing key keeps
+            its constant noise level. Unobserved pixels may carry any value (inf).
+        free_mass_to_light (bool, optional): The first observed map is light of an unknown,
+            constant mass-to-light ratio; its best-fitting log offset is removed at every
+            draw, as in `fit` (see `data_fit_loss`). With the flat prior on log Upsilon this
+            is the likelihood marginalised over the mass-to-light ratio, up to a constant.
         poisson_tol (float, optional): Tolerance of the Poisson self-consistency
             prior. A reasonable choice is the penalty attained by the ground truth.
+        poisson_weight (float, optional): The Poisson prior of `fit`'s objective:
+            `-0.5 * poisson_weight * penalty` is added to the log-likelihood. For a fit
+            with `loss_weights=(1, 1, 1, w_P)` and n observed pixels this is `n * w_P`
+            (= n_P / tau^2). Exclusive with `poisson_tol`.
+        precondition_cov (tuple, optional): `(names, cov)`, a covariance matrix of the
+            log-parameters `names` (bare names, any order, covering exactly the free
+            parameters) to whiten with, instead of the diagonal curvature estimate of
+            `precondition` (see Preconditioning).
         lr_decay (float, optional): Final learning rate as a fraction of
             `learning_rate` (exponential schedule). Stochastic VI does not converge at
             a fixed step size -- it reaches a noise ball and rattles around inside it.
@@ -1290,7 +1379,8 @@ def fit_vi(
             - 'samples'      : the same draws in physical units (exp)
             - 'posterior'    : per-parameter median / +-1 sigma band, by group
             - 'pot_params', 'disk_df_params', 'bulge_df_params': posterior median
-            - 'precond_scale': the whitening scales `s`
+            - 'precond_scale': the whitening scales `s` (with `precondition_cov`: the
+                               square roots of its diagonal)
             - 'at_bound'     : per-parameter flag, True where the initial point sits
                                on a physical bound. The posterior there is a TRUNCATED
                                Gaussian reported as an untruncated one, so its width is
@@ -1299,6 +1389,8 @@ def fit_vi(
             - 'frozen'       : the values held fixed
     """
     poisson_kwargs = poisson_kwargs or {}
+    if poisson_tol is not None and poisson_weight is not None:
+        raise ValueError("fit_vi: give the Poisson prior as poisson_tol or poisson_weight, not both.")
 
     # --------------------------------------------------------------------------
     # 1. Flatten the parameter tree; split free vs frozen
@@ -1347,6 +1439,13 @@ def fit_vi(
     use_v = 'v_rot' in use_terms
     use_s = 'sigma' in use_terms
 
+    # Per-pixel errors (constant unless `error_maps` is given). Unobserved pixels may
+    # carry any error, even inf or 0: they get 1 here and weight 0 in the sums.
+    errors = {'mass': noise_mass_dex, 'v_rot': noise_v, 'sigma': noise_sigma}
+    errors.update({k: v for k, v in (error_maps or {}).items() if k in errors})
+    err_mass, err_v, err_s = (jnp.where(data_mask, jnp.asarray(errors[k]), 1.0)
+                              for k in ('mass', 'v_rot', 'sigma'))
+
     # Importance proposals fixed for the whole run (see Notes)
     if proposal_params is None:
         proposal_params = (init_pot_params, init_disk_df_params, init_bulge_df_params)
@@ -1367,22 +1466,30 @@ def fit_vi(
         chi2 = 0.0
         if use_mass:
             r = (jnp.log10(m['mass'] + mass_floor)
-                 - jnp.log10(obs_mass + mass_floor)) / noise_mass_dex
+                 - jnp.log10(obs_mass + mass_floor))
+            if free_mass_to_light:
+                r = r - log_mass_to_light(m, {'mass': obs_mass}, mass_floor=mass_floor,
+                                          mask=data_mask, error_maps={'mass': err_mass},
+                                          weights=w_pix)
+            r = r / err_mass
             chi2 = chi2 + jnp.sum(w_pix * r**2)
         if use_v:
-            r = (m['v_rot'] - obs_v) / noise_v
+            r = (m['v_rot'] - obs_v) / err_v
             chi2 = chi2 + jnp.sum(w_pix * r**2)
         if use_s:
-            r = (m['sigma'] - obs_s) / noise_sigma
+            r = (m['sigma'] - obs_s) / err_s
             chi2 = chi2 + jnp.sum(w_pix * r**2)
 
         ll = -0.5 * chi2
         # Physics term: self-consistency as a soft prior, on the MASS-weighted tracers.
-        if poisson_tol is not None:
+        if poisson_tol is not None or poisson_weight is not None:
             penalty = compute_poisson_penalty(
                 x, y, z, w, baryonic_potential_raw,
                 pot_params_to_tuple(pot_params), **poisson_kwargs)
-            ll = ll - 0.5 * (penalty / poisson_tol) ** 2
+            if poisson_weight is not None:
+                ll = ll - 0.5 * poisson_weight * penalty
+            else:
+                ll = ll - 0.5 * (penalty / poisson_tol) ** 2
         return ll
 
     def log_joint(u_free):
@@ -1404,7 +1511,16 @@ def fit_vi(
     hi_np = np.asarray(log_hi_vec)[free_idx]
     at_bound = (u0_np - lo_np < precond_delta) | (hi_np - u0_np < precond_delta)
 
-    if precondition:
+    if precondition_cov is not None:
+        cov_names, cov_in = precondition_cov
+        cov_names = list(cov_names)
+        if sorted(cov_names) != sorted(k for _, k in free_names):
+            raise ValueError(f"fit_vi: precondition_cov must cover exactly the free parameters "
+                             f"{[k for _, k in free_names]}, got {cov_names}")
+        order = [cov_names.index(k) for _, k in free_names]
+        whiten = np.linalg.cholesky(np.asarray(cov_in, dtype=float)[np.ix_(order, order)])
+        scale = np.sqrt(np.diag(whiten @ whiten.T))
+    elif precondition:
         lj = jax.jit(log_joint)
         f0 = float(lj(u0_free))
         scale = np.empty(D)
@@ -1432,11 +1548,14 @@ def fit_vi(
                 print(f"        {k:16s} {scale[j]:.3e}")
     else:
         scale = np.ones(D)
-    scale_j = jnp.asarray(scale)
+    if precondition_cov is None:
+        whiten = np.diag(scale)
+    whiten_j = jnp.asarray(whiten)
 
-    # VI runs on whitened coordinates z, with u_free = u0_free + scale * z.
+    # VI runs on whitened coordinates z, with u_free = u0_free + whiten @ z (whiten is
+    # diag(scale) unless a full covariance was given).
     def log_joint_z(z):
-        return log_joint(u0_free + scale_j * z)
+        return log_joint(u0_free + whiten_j @ z)
 
     # --------------------------------------------------------------------------
     # 4. Variational family q(z) = N(m, L L^T)  (or diagonal L)
@@ -1532,8 +1651,8 @@ def fit_vi(
     # --------------------------------------------------------------------------
     Lz = np.asarray(scale_tril(vi_params))
     mz = np.asarray(vi_params['mu'])
-    mu = np.asarray(u0_free) + scale * mz            # log-space mean
-    L = scale[:, None] * Lz                          # log-space Cholesky factor
+    mu = np.asarray(u0_free) + whiten @ mz           # log-space mean
+    L = whiten @ Lz                                  # log-space Cholesky factor
     cov = L @ L.T
     std = np.sqrt(np.diag(cov))
     corr = cov / np.outer(std, std)
