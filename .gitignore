@@ -1,4 +1,7 @@
 
+# macOS Finder metadata
+.DS_Store
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -70,7 +73,7 @@ instance/
 .scrapy
 
 # Sphinx documentation
-docs/_build/
+doc/_build/
 
 # PyBuilder
 .pybuilder/
@@ -139,5 +142,13 @@ dmypy.json
 cython_debug/
 
 notebooks/figures/*
+notebooks/geckos/data/*
+notebooks/geckos/plots/*
 
 phoenix/torus_mapping_agama/data_mapping/*
+notebooks/old/*
+notebooks/geckos/*
+# training data and runs of the surrogate (phoenix.surrogate.data / .train)
+data/surrogate/
+runs/
+notebooks/output/*

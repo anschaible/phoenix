@@ -1,3 +1,8 @@
+"""Tests of phoenix.distribution_functions.frequencies against analytic potentials.
+
+Circular velocity, Omega, kappa and nu in the harmonic and Kepler potentials and a disk
+potential, the guiding radius R_c(L_z), vectorisation, broadcasting and jit.
+"""
 import jax
 import jax.numpy as jnp
 import numpy as np
