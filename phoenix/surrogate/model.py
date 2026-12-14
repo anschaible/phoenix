@@ -86,6 +86,7 @@ def orbit_physics(actions, pot):
     Lp = jnp.abs(actions[:, 2])
 
     def single(jr, jz, lp, p):
+        """R_c, R_f and Omega, kappa, nu at R_f of one orbit in its own potential p."""
         p = tuple(p[i] for i in range(7))
         Rc = _Rc_scalar(total_potential_raw, jnp.maximum(lp, L_MIN), 8.0, *p)
         Rf = _Rc_scalar(total_potential_raw, jnp.maximum(lp + jr + jz, L_MIN), 8.0, *p)
@@ -182,12 +183,18 @@ def loss_scales(phys):
 
 
 class CoefficientNet(nn.Module):
-    """Residual MLP from the invariant features to the 12 coefficients c_k."""
+    """Residual MLP from the invariant features to the 12 coefficients c_k.
+
+    Attributes:
+        hidden: Width of the hidden layers.
+        blocks: Number of residual blocks (two dense layers each, SiLU activations).
+    """
     hidden: int = 256
     blocks: int = 6
 
     @nn.compact
     def __call__(self, f):
+        """(N, N_FEATURES) standardised features -> (N, N_COEFFS) coefficients c_k."""
         h = nn.silu(nn.Dense(self.hidden)(f))
         for _ in range(self.blocks):
             r = h
@@ -208,32 +215,3 @@ def forward(net, params, feat_mean, feat_std, actions, angles, potentials):
     f = (features(angles, pot, phys) - feat_mean) / feat_std
     coeffs = net.apply({"params": params}, f)
     return frame_to_physical(frame_prediction(coeffs, angles, phys), actions, angles)
-
-
-class LegacySurrogate(nn.Module):
-    """The first Phoenix network (weights of 2026-11-09): a plain MLP on
-    (J, sin theta, cos theta, potential) -> (x, v) without any built-in physics."""
-    hidden_features: int = 256
-    num_blocks: int = 4
-    output_features: int = 6
-
-    @nn.compact
-    def __call__(self, x):
-        x = nn.Dense(self.hidden_features)(x)
-        x = nn.silu(x)
-        for i in range(self.num_blocks):
-            # explicit names: the saved weights use the original class name
-            x = _LegacyResidualBlock(features=self.hidden_features, name=f"ResidualBlock_{i}")(x)
-        return nn.Dense(self.output_features)(x)
-
-
-class _LegacyResidualBlock(nn.Module):
-    features: int
-
-    @nn.compact
-    def __call__(self, x):
-        residual = x
-        x = nn.Dense(self.features)(x)
-        x = nn.silu(x)
-        x = nn.Dense(self.features)(x)
-        return nn.silu(x + residual)

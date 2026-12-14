@@ -31,7 +31,8 @@ NETWORK_INPUT_SCALE = (1e11, 1.0, 1e11, 1.0, 1.0, 1e11, 1.0)
 
 
 def total_potential_raw(x, y, z, M_halo, a_halo, M_disk, a_disk, b_disk, M_bulge, a_bulge):
-    """Combined NFW halo + Miyamoto-Nagai disk + Isochrone bulge potential.
+    """Combined NFW halo + Miyamoto-Nagai disk + Isochrone bulge potential, in (km/s)^2, at
+    positions (x, y, z) in kpc.
 
     Parameters are passed positionally (not via a dict) so this can be handed
     directly to routines that call ``potential_fn(x, y, z, *params)``.
@@ -70,6 +71,7 @@ def galaxy_potential(pot_params: dict):
     params = pot_params_to_tuple(pot_params)
 
     def total_potential(x, y, z):
+        """Phi in (km/s)^2 at (x, y, z) in kpc."""
         return total_potential_raw(x, y, z, *params)
     return total_potential
 

@@ -51,6 +51,7 @@ class _OffsetMapper:
         self.offset = jnp.asarray(offset)
 
     def map_to_phase_space(self, actions, angles, potentials):
+        """The wrapped mapper's phase space with the positions shifted by `offset`."""
         ps = self.mapper.map_to_phase_space(actions, angles, potentials)
         return ps.at[:, :3].add(self.offset)
 
@@ -63,6 +64,7 @@ class _RecordingMapper:
         self.actions = None
 
     def map_to_phase_space(self, actions, angles, potentials):
+        """Records `actions`, then maps them with the wrapped mapper."""
         self.actions = np.asarray(actions)
         return self.mapper.map_to_phase_space(actions, angles, potentials)
 
@@ -543,6 +545,7 @@ def test_render_maps_batched_handles_a_ragged_final_chunk(fake_mapper, all_param
 # blur_maps
 # ==============================================================================
 def _blob_maps(grid_size=32, soft_bin_h=0.7, seed=0):
+    """Maps of 300 random weighted particles in an elongated Gaussian blob."""
     rng = np.random.default_rng(seed)
     n = 300
     x = jnp.asarray(rng.normal(0.0, 3.0, n))
@@ -834,6 +837,7 @@ class _RangeMapper:
         self.actions = None
 
     def map_to_phase_space(self, actions, angles, potentials):
+        """Records `actions`, then maps them with the wrapped mapper."""
         self.actions = np.asarray(actions)
         return self.mapper.map_to_phase_space(actions, angles, potentials)
 

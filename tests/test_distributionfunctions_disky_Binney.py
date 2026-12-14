@@ -1,11 +1,14 @@
+"""Tests of the quasi-isothermal disk DF (phoenix.distribution_functions.disk).
+
+The radial profiles, the DF against its analytic form in a harmonic potential, its normalisation
+to the disk mass, its parameter checks, jit and gradients, and the retrograde orbits.
+"""
 import pytest
 import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
 
-# --- Import your module ---
-# Ensure your file is named disk_df.py or adjust the import
 from phoenix.distribution_functions.disk import (
     Sigma_exp,
     sigmaR_of_Rc,

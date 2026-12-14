@@ -1,3 +1,12 @@
+"""
+The double-power-law distribution function of the bulge and an importance-sampling proposal
+exactly proportional to it.
+
+The DF is Agama's DoublePowerLaw with unit action coefficients, a function of the total action
+J_R + J_z + |J_phi| alone; it does not depend on the potential. Its amplitude follows from the
+bulge mass (`double_power_law_N0`), so its free parameters are J0_spheroid, Gamma_spheroid,
+Beta_spheroid and eta_spheroid.
+"""
 import jax
 import jax.numpy as jnp
 from jax.scipy.special import betaln
@@ -55,10 +64,10 @@ def f_double_power_law(Jr: ArrayLike, Jz: ArrayLike, Jphi: ArrayLike, params: Di
     Parameters
     ----------
     Jr, Jz, Jphi : ArrayLike
-        The orbital actions (Radial, Vertical, Azimuthal).
+        The orbital actions (Radial, Vertical, Azimuthal), in kpc km/s.
     params : dict
         Dictionary of physical parameters. Must contain:
-        - 'J0_spheroid': Transition action scale
+        - 'J0_spheroid': Transition action scale (kpc km/s)
         - 'Gamma_spheroid': Inner logarithmic slope (< 3)
         - 'Beta_spheroid': Outer logarithmic slope (> 3)
         - 'eta_spheroid' (optional): Sharpness of the transition (default: 1.0)
@@ -146,6 +155,7 @@ def double_power_law_proposal(params: Dict, x_min: float = 1e-6, x_max: float = 
     a, b = jnp.maximum(a_raw, 0.02), jnp.maximum(b_raw, 0.02)
 
     def sample(key: jax.Array, n: int):
+        """n candidate actions (J_R, J_z, J_phi >= 0), shape (n, 3), and their log proposal density."""
         k_a, k_b, k_u, k_exp = jax.random.split(key, 4)
         # log of a beta-prime variate G_a / G_b; log-gamma draws stay accurate for small shapes
         log_y = jax.random.loggamma(k_a, a, shape=(n,)) - jax.random.loggamma(k_b, b, shape=(n,))

@@ -1,3 +1,8 @@
+"""Tests of the double-power-law DF (phoenix.distribution_functions.spheroid).
+
+Shapes, the formula, its asymptotic slopes, jit and gradients, the dependence on |J_phi|, and
+the normalisation N0 to the bulge mass.
+"""
 import pytest
 import jax
 import jax.numpy as jnp

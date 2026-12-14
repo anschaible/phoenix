@@ -48,6 +48,7 @@ OBS_SEED, MODEL_SEED = 11, 5
 
 
 def _loss_setup(fake_mapper, all_params, loss_weights=(1.0, 1.0, 1.0, 0.5)):
+    """The loss of a mock of `all_params` (other sampling seed) and the true log-parameters."""
     pot, disk, bulge = all_params
     obs = make_observation(fake_mapper, pot, disk, bulge, prng_seed=OBS_SEED, **CFG)
     loss_fn = make_loss_fn(fake_mapper, obs, prng_seed=MODEL_SEED, loss_weights=loss_weights,
@@ -56,6 +57,7 @@ def _loss_setup(fake_mapper, all_params, loss_weights=(1.0, 1.0, 1.0, 0.5)):
 
 
 def _as_float64(params_log):
+    """The log-parameter pytree in float64, for finite differences."""
     return jax.tree_util.tree_map(lambda v: jnp.asarray(v, dtype=jnp.float64), params_log)
 
 
@@ -149,6 +151,7 @@ class _FarAwayMapper:
         self.inner = inner
 
     def map_to_phase_space(self, actions, angles, potentials):
+        """The inner mapper's phase space, shifted by 200 kpc in x."""
         return self.inner.map_to_phase_space(actions, angles, potentials).at[:, 0].add(200.0)
 
 
@@ -172,6 +175,7 @@ def test_gradient_is_finite_when_the_population_misses_the_grids(fake_mapper, al
 # THE INDIVIDUAL PATHS
 # ==============================================================================
 def _tracers(fake_mapper, params_log):
+    """The tracer population (x, y, z, vx, vy, vz, w) at `params_log`."""
     pot, disk, bulge = log_to_params(params_log)
     return sample_and_map_particles(fake_mapper, pot, disk, bulge, prng_seed=MODEL_SEED,
                                     N_disk=N_DISK, N_bulge=N_BULGE)

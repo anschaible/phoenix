@@ -42,6 +42,7 @@ def _plummer_sphere(n=2000, M=M_PLUMMER, a=A_PLUMMER, seed=0):
 
 
 def _plummer_density(r, M=M_PLUMMER, a=A_PLUMMER):
+    """The analytic density of a Plummer sphere at radius r."""
     return 3.0 * M / (4.0 * np.pi * a ** 3) * (1.0 + r ** 2 / a ** 2) ** -2.5
 
 

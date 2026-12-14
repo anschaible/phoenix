@@ -23,6 +23,7 @@ class FakeMapper:
     """
 
     def map_to_phase_space(self, actions, angles, potentials):
+        """(N, 3) actions, (N, 3) angles, (N, 7) potentials -> (N, 6) (x, y, z, vx, vy, vz)."""
         Jr, Jz, Jphi = actions[:, 0], actions[:, 1], actions[:, 2]
         th_r, th_z, th_phi = angles[:, 0], angles[:, 1], angles[:, 2]
         # Same column order as the real surrogate, masses in units of 1e11 Msun.
@@ -52,11 +53,13 @@ class FakeMapper:
 
 @pytest.fixture
 def fake_mapper():
+    """A `FakeMapper` instance."""
     return FakeMapper()
 
 
 @pytest.fixture
 def pot_params():
+    """The potential of the README's toy galaxy (Msun, kpc)."""
     return {
         'M_halo': 1e12, 'a_halo': 20.0,
         'M_disk': 5e10, 'a_disk': 3.0, 'b_disk': 0.3,
@@ -66,6 +69,7 @@ def pot_params():
 
 @pytest.fixture
 def disk_df_params():
+    """The disk DF parameters of the README's toy galaxy (kpc, km/s)."""
     return {
         'Rd': 3.0, 'RsigR': 6.0, 'RsigZ': 6.0,
         'sigmaR0_R0': 35.0, 'sigmaz0_R0': 20.0,
@@ -74,6 +78,7 @@ def disk_df_params():
 
 @pytest.fixture
 def bulge_df_params():
+    """The bulge DF parameters of the README's toy galaxy (J0 in kpc km/s)."""
     return {
         'J0_spheroid': 100.0,
         'Gamma_spheroid': 1.5, 'Beta_spheroid': 4.5, 'eta_spheroid': 1.0,

@@ -1,28 +1,36 @@
+"""
+Analytic gravitational potentials Phi(x, y, z), as defined in Agama's reference
+(https://github.com/GalacticDynamics-Oxford/Agama/blob/master/doc/reference.pdf).
+
+Units: positions and scale lengths in kpc, masses in Msun, velocities in km/s, so Phi is in
+(km/s)^2 with G = `phoenix.constants.G`. The galaxy model uses `nfw_potential`,
+`miyamoto_nagai_potential` and `isochrone_potential` (combined in
+`phoenix.potentials.combined`); the other profiles serve tests.
+"""
 import jax
 import jax.numpy as jnp
 
 from phoenix.constants import G
 
-# follow Agama notes (https://github.com/GalacticDynamics-Oxford/Agama/blob/master/doc/reference.pdf)
 
 @jax.jit
 def plummer_potential(x, y, z, M, a):
     """
-    Plummer potential in 3D.
+    Plummer potential in 3D, Phi = -G M / sqrt(r^2 + a^2).
 
     Parameters
     ----------
     x, y, z : float or array
-        Cartesian coordinates
+        Cartesian coordinates (kpc)
     M : float
-        Mass
+        Mass (Msun)
     a : float
-        Scale radius
+        Scale radius (kpc)
 
     Returns
     -------
     Phi : float or array
-        Gravitational potential at (x, y, z)
+        Gravitational potential at (x, y, z), in (km/s)^2
     """
     r2 = x**2 + y**2 + z**2
     return -G * M / jnp.sqrt(a**2 + r2)
@@ -30,21 +38,21 @@ def plummer_potential(x, y, z, M, a):
 @jax.jit
 def isochrone_potential(x, y, z, M, a):
     """
-    Isochrone potential in 3D.
+    Isochrone potential in 3D, Phi = -G M / (a + sqrt(r^2 + a^2)).
 
     Parameters
     ----------
     x, y, z : float or array
-        Cartesian coordinates
+        Cartesian coordinates (kpc)
     M : float
-        Mass
+        Mass (Msun)
     a : float
-        Scale radius
+        Scale radius (kpc)
 
     Returns
     -------
     Phi : float or array
-        Gravitational potential at (x, y, z)
+        Gravitational potential at (x, y, z), in (km/s)^2
     """
     r2 = x**2 + y**2 + z**2
     return -G * M / (a + jnp.sqrt(r2 + a**2))
@@ -52,21 +60,21 @@ def isochrone_potential(x, y, z, M, a):
 @jax.jit
 def nfw_potential(x, y, z, M, a):
     """
-    Navarro-Frenk-White potential in 3D.
+    Navarro-Frenk-White potential in 3D, Phi = -G M ln(1 + r/a) / r.
 
     Parameters
     ----------
     x, y, z : float or array
-        Cartesian coordinates
+        Cartesian coordinates (kpc)
     M : float
-        Mass
+        Mass parameter (Msun), see the notes
     a : float
-        Scale radius
+        Scale radius (kpc)
 
     Returns
     -------
     Phi : float or array
-        Gravitational potential at (x, y, z)
+        Gravitational potential at (x, y, z), in (km/s)^2
 
     Notes
     -----
@@ -87,23 +95,23 @@ def nfw_potential(x, y, z, M, a):
 @jax.jit
 def miyamoto_nagai_potential(x, y, z, M, a, b):
     """
-    Miyamoto-Nagai potential in 3D.
+    Miyamoto-Nagai potential in 3D, Phi = -G M / sqrt(R^2 + (a + sqrt(z^2 + b^2))^2).
 
     Parameters
     ----------
     x, y, z : float or array
-        Cartesian coordinates
+        Cartesian coordinates (kpc)
     M : float
-        Mass
+        Mass (Msun)
     a : float
-        Radial scale length
+        Radial scale length (kpc)
     b : float
-        Vertical scale height
+        Vertical scale height (kpc)
 
-    Returns 
+    Returns
     -------
     Phi : float or array
-        Gravitational potential at (x, y, z)
+        Gravitational potential at (x, y, z), in (km/s)^2
     """
     R2 = x**2 + y**2
     B = jnp.sqrt(z**2 + b**2)
@@ -113,25 +121,26 @@ def miyamoto_nagai_potential(x, y, z, M, a, b):
 @jax.jit
 def logarithmic_potential(x, y, z, v0, rcore, p, q):
     """
-    Logarithmic potential in 3D with axis ratios.
+    Logarithmic potential in 3D with axis ratios,
+    Phi = v0^2 / 2 ln(rcore^2 + x^2 + (y/p)^2 + (z/q)^2).
 
     Parameters
     ----------
     x, y, z : float or array
-        Cartesian coordinates
+        Cartesian coordinates (kpc)
     v0 : float
-        Velocity
+        Asymptotic circular velocity (km/s)
     rcore : float
-        Scale radius
+        Core radius (kpc)
     p : float
         Axis ratio (y-axis)
     q : float
         Axis ratio (z-axis)
-    
+
     Returns
     -------
     Phi : float or array
-        Gravitational potential at (x, y, z)
+        Gravitational potential at (x, y, z), in (km/s)^2
     """
     rtilde2 = x**2 + (y / p)**2 + (z / q)**2
     return 0.5 * v0**2 * jnp.log(rcore**2 + rtilde2)
@@ -140,23 +149,23 @@ def logarithmic_potential(x, y, z, v0, rcore, p, q):
 @jax.jit
 def harmonic_potential(x, y, z, Omega, p, q):
     """
-    Harmonic potential in 3D with axis ratios.
-    
+    Harmonic potential in 3D with axis ratios, Phi = Omega^2 / 2 (x^2 + (y/p)^2 + (z/q)^2).
+
     Parameters
     ----------
     x, y, z : float or array
-        Cartesian coordinates
+        Cartesian coordinates (kpc)
     Omega : float
-        Frequency
+        Oscillation frequency along x (km/s/kpc)
     p : float
         Axis ratio (y-axis)
     q : float
         Axis ratio (z-axis)
-    
+
     Returns
     -------
     Phi : float or array
-        Gravitational potential at (x, y, z)
+        Gravitational potential at (x, y, z), in (km/s)^2
     """
     rtilde2 = x**2 + (y / p)**2 + (z / q)**2
     return 0.5 * Omega**2 * rtilde2

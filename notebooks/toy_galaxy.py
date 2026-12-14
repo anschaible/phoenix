@@ -187,6 +187,7 @@ def save_setup(path, truth, init, obs_errors, budget, mask, mass_floor, w_poisso
 
 
 def load_setup(path):
+    """Reads a file written by `save_setup`, with the error maps as arrays (None -> inf)."""
     raw = json.loads(Path(path).read_text())
     to_array = lambda rows: np.array([[np.inf if x is None else x for x in row] for row in rows])
     raw["obs_errors"] = {k: to_array(v) for k, v in raw["obs_errors"].items()}
@@ -218,11 +219,14 @@ def ensemble_jobs(n_realisations, n_seed_refits):
 
 
 def _job_path(out, k, prior, seed):
+    """Result file of one fit: real_<k>_<data|prior>[_seed<seed>].json in `out`."""
     return Path(out) / (f"real_{k:03d}_{'prior' if prior else 'data'}"
                         + ("" if seed == 100 + k else f"_seed{seed}") + ".json")
 
 
 def _worker(args):
+    """Worker mode: runs the fits `args.jobs` ("k,prior,seed") in turn, skipping those whose
+    result for this setup exists."""
     from phoenix.surrogate import PhoenixMapper
     mapper, setup, h = PhoenixMapper(), load_setup(args.setup), setup_hash(args.setup)
     for job in args.jobs:
@@ -237,6 +241,8 @@ def _worker(args):
 
 
 def main(argv=None):
+    """Command line: spreads the ensemble's fits over `--workers` processes, each pinned to its
+    own cores, and waits for them. Returns 1 if a worker failed, else 0."""
     ap = argparse.ArgumentParser(description="Ensemble of noise realisations of the toy galaxy.")
     ap.add_argument("--setup", required=True, help="JSON written by the notebook (Section 3)")
     ap.add_argument("--out", required=True, help="directory for one JSON per realisation and fit")

@@ -4,9 +4,7 @@ Loading and running the trained Phoenix surrogate.
 A surrogate is a pair of files: `<name>.msgpack` (the flax weights) and `<name>.json` (the
 metadata: architecture, feature normalisation, the potential box and the action range it was
 trained on). `PhoenixMapper()` loads `weights/phoenix_surrogate.*` from this directory, which
-`python -m phoenix.surrogate.train --install` writes. Until a network has been trained there it
-falls back to the first network (`weights/legacy/`), with a warning: that network does not
-conserve L_z, energy or phase-space volume and is ~0.5 kpc / ~15 km/s off Agama.
+`python -m phoenix.surrogate.train --install` writes.
 """
 import json
 import warnings
@@ -22,17 +20,25 @@ from phoenix.surrogate import model
 
 WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 DEFAULT_WEIGHTS = WEIGHTS_DIR / "phoenix_surrogate.msgpack"
-LEGACY_WEIGHTS = WEIGHTS_DIR / "legacy" / "phoenix_weights.msgpack"
 
 
 def _shapes(tree):
+    """The array shapes of a pytree, to check saved weights against an architecture."""
     return jax.tree_util.tree_map(lambda a: tuple(np.shape(a)), tree)
+
+
+def _installed_weights():
+    """The weights `PhoenixMapper()` loads (`DEFAULT_WEIGHTS`); an error if none are installed."""
+    if not DEFAULT_WEIGHTS.exists():
+        raise FileNotFoundError(
+            f"No trained surrogate at {DEFAULT_WEIGHTS}. Train one with "
+            "`python -m phoenix.surrogate.train --install` (see the README).")
+    return DEFAULT_WEIGHTS
 
 
 def installed_metadata():
     """Metadata of the surrogate `PhoenixMapper()` loads, read without loading the network."""
-    path = DEFAULT_WEIGHTS if DEFAULT_WEIGHTS.exists() else LEGACY_WEIGHTS
-    return json.loads(path.with_suffix(".json").read_text())
+    return json.loads(_installed_weights().with_suffix(".json").read_text())
 
 
 class PhoenixMapper:
@@ -41,12 +47,12 @@ class PhoenixMapper:
 
     Args:
         weights_path: msgpack file with the network weights; the metadata are read from the JSON
-            file of the same name. Default: the trained surrogate in phoenix/surrogate/weights/,
-            or the legacy network if none has been trained yet.
+            file of the same name. Default: the trained surrogate in phoenix/surrogate/weights/
+            (`DEFAULT_WEIGHTS`).
         verbose: print which network is loaded.
 
     Attributes:
-        architecture: 'symmetric_mlp' (see `phoenix.surrogate.model`) or 'legacy_mlp'.
+        architecture: 'symmetric_mlp', the architecture of `phoenix.surrogate.model`.
         j_max: (J_R, J_z, |J_phi|) range of the training data (kpc km/s); outside it the
             network extrapolates.
         training_bounds: {potential parameter: (lo, hi)} box of the training potentials.
@@ -54,41 +60,23 @@ class PhoenixMapper:
     """
 
     def __init__(self, weights_path=None, verbose=False):
-        if weights_path is None:
-            weights_path = DEFAULT_WEIGHTS
-            if not weights_path.exists():
-                warnings.warn(
-                    f"No trained surrogate at {DEFAULT_WEIGHTS}; using the legacy network, which is "
-                    "~0.5 kpc / ~15 km/s off Agama and breaks L_z, energy and phase-space volume. "
-                    "Train one with `python -m phoenix.surrogate.train --install`.",
-                    UserWarning, stacklevel=2)
-                weights_path = LEGACY_WEIGHTS
-        self.weights_path = Path(weights_path)
+        """Loads the weights and metadata and compiles the map; see the class docstring."""
+        self.weights_path = Path(_installed_weights() if weights_path is None else weights_path)
         meta_path = self.weights_path.with_suffix(".json")
         self.meta = json.loads(meta_path.read_text())
         self.architecture = self.meta["architecture"]
+        if self.architecture != model.ARCHITECTURE:
+            raise ValueError(f"Unknown surrogate architecture {self.architecture!r} in {meta_path}; "
+                             f"PhoenixMapper loads {model.ARCHITECTURE!r} networks.")
 
-        if self.architecture == model.ARCHITECTURE:
-            net = model.CoefficientNet(hidden=self.meta["hidden"], blocks=self.meta["blocks"])
-            template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, model.N_FEATURES)))["params"]
-            mean = jnp.asarray(self.meta["feature_mean"])
-            std = jnp.asarray(self.meta["feature_std"])
+        net = model.CoefficientNet(hidden=self.meta["hidden"], blocks=self.meta["blocks"])
+        template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, model.N_FEATURES)))["params"]
+        mean = jnp.asarray(self.meta["feature_mean"])
+        std = jnp.asarray(self.meta["feature_std"])
 
-            def fn(params, actions, angles, potentials):
-                return model.forward(net, params, mean, std, actions, angles, potentials)
-        elif self.architecture == "legacy_mlp":
-            net = model.LegacySurrogate(hidden_features=self.meta["hidden"],
-                                        num_blocks=self.meta["blocks"])
-            template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, 16)))["params"]
-            stats = np.load(self.weights_path.parent / self.meta["norm_stats"])
-            in_mu, in_std, out_mu, out_std = (jnp.asarray(stats[k])
-                                              for k in ("in_mu", "in_std", "out_mu", "out_std"))
-
-            def fn(params, actions, angles, potentials):
-                inputs = jnp.hstack([actions, jnp.sin(angles), jnp.cos(angles), potentials])
-                return net.apply({"params": params}, (inputs - in_mu) / in_std) * out_std + out_mu
-        else:
-            raise ValueError(f"Unknown surrogate architecture {self.architecture!r} in {meta_path}.")
+        def fn(params, actions, angles, potentials):
+            """The surrogate: (N, 3) actions and angles, (N, 7) potentials -> (N, 6)."""
+            return model.forward(net, params, mean, std, actions, angles, potentials)
 
         params = msgpack_restore(self.weights_path.read_bytes())
         if (jax.tree_util.tree_structure(params) != jax.tree_util.tree_structure(template)
@@ -108,6 +96,7 @@ class PhoenixMapper:
             print(f"Phoenix surrogate: {self.architecture} from {self.weights_path}")
 
     def __repr__(self):
+        """The architecture and the weights file of the loaded network."""
         return f"PhoenixMapper(architecture={self.architecture!r}, weights={str(self.weights_path)!r})"
 
     def map_to_phase_space(self, actions, angles, potentials):
@@ -131,6 +120,8 @@ class PhoenixMapper:
         return self._fn(self.params, jnp.asarray(actions), jnp.asarray(angles), jnp.asarray(potentials))
 
     def _check_potentials(self, potentials):
+        """Warns if concrete `potentials` (N, 7) lie outside the training box; traced values
+        (inside jit or a gradient) cannot be checked and are skipped."""
         try:
             p = np.asarray(potentials, dtype=float).reshape(-1, len(POTENTIAL_PARAM_NAMES))
         except Exception:          # traced values (jit, grad): not checkable here

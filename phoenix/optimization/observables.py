@@ -1,3 +1,16 @@
+"""
+Differentiable observables of a model galaxy: the maps an integral-field observation gives,
+computed from the potential and DF parameters.
+
+The chain is `sample_and_map_particles` (actions importance-sampled from the disk and bulge DFs,
+random angles, and the surrogate's map to positions and velocities) -> `apply_mass_to_light`
+(optional per-component mass-to-light ratios) -> `project_to_sky` (any inclination) ->
+`bin_maps` (each tracer spread over the pixels as a small Gaussian). The result is the mass (or
+light) per pixel, the mean line-of-sight velocity 'v_rot' and the line-of-sight velocity
+dispersion 'sigma', all differentiable in every parameter. `generate_edge_on_maps` runs the
+whole chain, `render_maps_batched` does the same for large tracer numbers in chunks, and
+`blur_maps` smooths maps to a coarser resolution.
+"""
 import jax
 import jax.numpy as jnp
 from jax.scipy.stats import norm
@@ -14,6 +27,7 @@ def disk_df_wrapper(mass):
     """The quasi-isothermal DF normalised to `mass`, as a DF with the samplers' signature
     df(Jr, Jz, Jphi, Phi_xyz, theta, params)."""
     def df(Jr, Jz, Jphi, Phi_xyz, theta, params):
+        """The qDF at the actions, in the potential Phi_xyz(x, y, z, *theta)."""
         return f_disc_from_params(Jr, Jz, Jphi, Phi_xyz, theta, params, mass)
     return df
 
@@ -22,6 +36,7 @@ def spheroid_df_wrapper(mass):
     """The double power law normalised to `mass`, as a DF with the samplers' signature
     df(Jr, Jz, Jphi, Phi_xyz, theta, params); it does not depend on the potential."""
     def df(Jr, Jz, Jphi, Phi_xyz, theta, params):
+        """The double power law at the actions; Phi_xyz and theta are ignored."""
         return f_double_power_law(Jr, Jz, Jphi, params, mass)
     return df
 
@@ -88,9 +103,11 @@ def sample_and_map_particles(
             only, so the bulge candidates are drawn with J_phi >= 0 and each gets the sign
             +1 with this probability, -1 otherwise, before it is mapped; the surrogate maps
             a retrograde orbit as the mirror image of the prograde one.
+
             - 0.5 (default) => Equal prograde/retrograde => Non-rotating, pressure-supported.
             - 1.0 => Fully co-rotating central component.
         sampler (str, optional): How action-space candidates are turned into weights.
+
             - 'importance' (default): importance sampling with a proposal matched
               to each DF's own action scales (`sample_df_importance`). Unbiased and
               tuning-free. The disk uses `disk.qdf_proposal`, the bulge
@@ -126,10 +143,13 @@ def sample_and_map_particles(
             derivative. See `pipeline.fit`'s `proposal_refresh`. Ignored by the soft sampler.
 
     Returns:
-        tuple: A fully differentiable tracer population containing (x, y, z, vx, vy, vz, weights).
+        tuple: A fully differentiable tracer population containing (x, y, z, vx, vy, vz, weights),
+            each of shape (N_disk + N_bulge,), the disk tracers first.
+
             - x, y, z (Array): 3D spatial coordinates (kpc).
             - vx, vy, vz (Array): Velocities (km/s), as mapped.
-            - all_weights (Array): Particle weights, properly scaled by M_disk and M_bulge.
+            - all_weights (Array): Particle masses (Msun): the disk weights sum to M_disk and
+              the bulge weights to M_bulge.
     """
     # 1. Unpack Potential Parameters
     M_disk, M_bulge = pot_params['M_disk'], pot_params['M_bulge']
@@ -413,15 +433,17 @@ def bin_maps(
 
     Returns:
         dict: Containing the smoothed 2D maps and the grid edges:
+
             - 'mass': the weight PER PIXEL (e.g. Msun per pixel, not Msun/kpc^2);
               divide by the pixel area dx*dz for a surface density. Summed over the
               grid it recovers the weight that falls inside the grid.
             - 'v_rot': weighted mean of `vy` per pixel (first moment).
             - 'sigma': weighted dispersion of `vy` per pixel.
+            - 'x_edges', 'z_edges': grid edges for plotting.
+
             Pixels below `EMPTY_PIXEL_FRAC` of the total weight (or below the
             float32 guard `EMPTY_PIXEL_FLOOR`) have v_rot = 0 and
             sigma ~ 0.
-            - 'x_edges', 'z_edges': grid edges for plotting.
     """
     
     x_edges, z_edges, soft_bin_h = _grid(grid_size, extent_x, extent_z, soft_bin_h)
@@ -600,6 +622,7 @@ def blur_maps(
     Kz = Kz / jnp.sum(Kz, axis=1, keepdims=True)
 
     def _smooth(M):
+        """A (grid_z, grid_x) map convolved with the separable kernel."""
         return Kz @ M @ Kx.T
 
     mass = maps['mass']
@@ -640,6 +663,7 @@ def generate_edge_on_maps(
     of a galaxy model using Gaussian Soft-Binning (KDE).
 
     This function combines two steps:
+
     1. Samples tracer particles from the combined disk and bulge distribution 
        functions and maps them to 3D phase space via the Phoenix neural network.
     2. Projects these particles into an edge-on view (x-z plane with line-of-sight 

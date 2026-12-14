@@ -144,6 +144,7 @@ def exponential_proposal(J_scales: Tuple[float, float, float]) -> Callable:
                        for s in J_scales)
 
     def sample(key: jax.Array, n: int):
+        """n candidate actions (J_r, J_z, J_phi >= 0), shape (n, 3), and their log proposal density."""
         kr, kz, kphi = random.split(key, 3)
         Jr = random.exponential(kr, shape=(n,)) * s_r
         Jz = random.exponential(kz, shape=(n,)) * s_z
@@ -179,7 +180,8 @@ def sample_df_importance(
     is only faithful while `tau` is small compared with the typical value of
     `f/f_max` -- and it is not. Action-space DFs span many orders of magnitude
     over the sampled box: for the spheroid double power law with J0 = 60 and the
-    default J_bounds = (500, 500, 500), the median `f/f_max` is ~8e-6 against
+    box J_bounds = (500, 500, 500) the pipeline's 'soft' sampler uses for the
+    bulge, the median `f/f_max` is ~8e-6 against
     tau = 0.05. Then `f/f_max - u ~ -u` for essentially every candidate and the
     weight collapses to `sigmoid(-u/tau)`, a function of the *random draw alone*:
     measured corr(w, f) = 0.06, corr(w, u) = -0.58. The sampled population stops
@@ -219,6 +221,7 @@ def sample_df_importance(
     df : Callable
         The DF, with signature `df(Jr, Jz, Jphi, Phi_xyz, theta, params)`.
     key : PRNGKey
+        Random key of the proposal's draw.
     params : dict
         DF parameters.
     Phi_xyz : Callable
@@ -253,7 +256,7 @@ def sample_df_importance(
     # which are themselves second derivatives of Phi. Differentiating through that
     # produced NaN gradients for every potential and disk parameter partway into a
     # fit; the NaN guard in `pipeline.fit` then zeroed them, silently freezing those
-    # 16 parameters at their initial values while the 5 bulge parameters (whose
+    # parameters at their initial values while the bulge parameters (whose
     # proposal scale depends only on J0_spheroid) kept moving. stop_gradient removes
     # that failure mode without biasing the estimator.
     if proposal is None:

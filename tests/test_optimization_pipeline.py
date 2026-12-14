@@ -199,6 +199,7 @@ def test_make_observation_has_the_requested_resolution(fake_mapper, all_params):
 # data_fit_loss
 # ==============================================================================
 def _flat_maps(mass=1.0, v_rot=100.0, sigma=50.0, n=6):
+    """Uniform (n, n) maps."""
     return {
         'mass': jnp.full((n, n), mass),
         'v_rot': jnp.full((n, n), v_rot),
@@ -425,6 +426,7 @@ def test_loss_mass_floor_controls_the_data_mask(fake_mapper, all_params, obs_map
 # fit
 # ==============================================================================
 def _fit_kwargs(**overrides):
+    """Settings of a short, cheap `fit`, with `overrides`."""
     kw = dict(n_steps=4, poisson_kwargs=POISSON_KW, **CFG)
     kw.update(overrides)
     return kw
@@ -626,6 +628,7 @@ def test_scatter_params_is_multiplicative_in_log_space(pot_params):
 # fit_multistart
 # ==============================================================================
 def _fake_run(final_loss, tag):
+    """A minimal `fit` result whose last loss is `final_loss`, labelled by M_disk = tag."""
     return {'pot_params': {'M_disk': tag}, 'disk_df_params': {}, 'bulge_df_params': {},
             'history': {'loss': [10.0, final_loss]}}
 
@@ -752,6 +755,7 @@ def test_fit_multistart_end_to_end(fake_mapper, all_params, obs_maps):
 # MASS-TO-LIGHT IN THE LOSS
 # ==============================================================================
 def _terms(aux):
+    """The three data terms of a loss's aux dict, as floats."""
     return tuple(float(aux[k]) for k in ('mass_loss', 'vrot_loss', 'sigma_loss'))
 
 
@@ -1209,6 +1213,7 @@ class _BoxMapper:
         self.inner, self.training_bounds = inner, box
 
     def map_to_phase_space(self, actions, angles, potentials):
+        """The inner mapper's phase space, unchanged."""
         return self.inner.map_to_phase_space(actions, angles, potentials)
 
 

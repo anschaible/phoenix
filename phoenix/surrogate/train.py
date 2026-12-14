@@ -43,7 +43,17 @@ def _select_gpus(n):
 
 
 def load_data(path, max_potentials=None):
-    """The training file as numpy arrays (float32), with its attributes."""
+    """
+    The training file as numpy arrays (float32), with its attributes.
+
+    Args:
+        path: HDF5 file written by `phoenix.surrogate.data`.
+        max_potentials: Keep only the points of the first `max_potentials` potentials.
+
+    Returns:
+        (d, attrs): `d` holds the per-point 'actions', 'angles', 'xv', 'component', 'pot_id'
+        and the per-potential 'potentials' and 'split'; `attrs` the file's attributes.
+    """
     import h5py
     import numpy as np
     with h5py.File(path, "r") as f:
@@ -62,7 +72,18 @@ def load_data(path, max_potentials=None):
 
 
 def preprocess(actions, angles, xv, pot_phys, chunk=65536):
-    """Features, frame quantities, targets and loss scales of every row (numpy float32)."""
+    """
+    Features, frame quantities, targets and loss scales of every row (numpy float32).
+
+    Args:
+        actions, angles, xv: (N, 3), (N, 3) and (N, 6) arrays of the training points.
+        pot_phys: (N, 7) potential of each point, in physical units.
+        chunk: Rows per jitted batch (the last one is padded, so there is one compilation).
+
+    Returns:
+        [features (N, N_FEATURES), aux (N, 2 + len(AUX_KEYS)): theta_R, theta_z and the
+        orbit quantities of AUX_KEYS, targets (N, 6) in the prograde frame, loss scales (N, 6)].
+    """
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -70,6 +91,7 @@ def preprocess(actions, angles, xv, pot_phys, chunk=65536):
 
     @jax.jit
     def one(a, t, x, p):
+        """The four outputs for one chunk of rows."""
         phys = model.orbit_physics(a, p)
         aux = jnp.column_stack([t[:, 0], t[:, 1]] + [phys[k] for k in AUX_KEYS])
         return (model.features(t, p, phys), aux,
@@ -92,10 +114,12 @@ AUX_KEYS = ("Rc", "Rf", "Omega", "kappa", "nu", "a_R", "a_z", "s_R", "s_v", "Lp"
 
 
 def _phys_from_aux(aux):
+    """The orbit quantities `model.frame_prediction` needs, from columns 2.. of the aux array."""
     return {k: aux[:, i + 2] for i, k in enumerate(AUX_KEYS)}
 
 
 def _git_commit():
+    """Short hash of the checked-out commit, recorded in the metadata (None outside git)."""
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
                                        cwd=Path(__file__).parent, text=True,
@@ -105,6 +129,10 @@ def _git_commit():
 
 
 def main(argv=None):
+    """
+    Trains a network on a training file and writes it with its metadata (see the module
+    docstring); `python -m phoenix.surrogate.train --help` lists the options.
+    """
     ap = argparse.ArgumentParser(description="Train the Phoenix surrogate.")
     ap.add_argument("--data", required=True, help="HDF5 file from phoenix.surrogate.data")
     ap.add_argument("--out", required=True, help="output directory")
@@ -186,16 +214,19 @@ def main(argv=None):
     opt_state = opt.init(params)
 
     def residuals(params, f, a, t, s):
+        """Residuals of the prograde-frame prediction: absolute, and in units of the loss scales."""
         coeffs = net.apply({"params": params}, f)
         frame = model.frame_prediction(coeffs, a[:, :2], _phys_from_aux(a))
         return frame - t, (frame - t) / s
 
     def loss_fn(params, f, a, t, s):
+        """Mean Huber loss of the scaled residuals, in units of the Huber delta."""
         _, r = residuals(params, f, a, t, s)
         return jnp.mean(optax.huber_loss(r, delta=args.huber)) / args.huber
 
     @jax.jit
     def train_step(params, opt_state, perm, i, feats, aux, target, scale):
+        """One optimizer step on batch i of the permutation `perm`."""
         rows = jax.lax.dynamic_slice(perm, (i * args.batch,), (args.batch,))
         loss, grads = jax.value_and_grad(loss_fn)(params, feats[rows], aux[rows], target[rows], scale[rows])
         updates, opt_state = opt.update(grads, opt_state, params)
@@ -203,11 +234,13 @@ def main(argv=None):
 
     @jax.jit
     def eval_chunk(params, f, a, t, s):
+        """Per-row loss, position error (kpc) and velocity error (km/s)."""
         diff, r = residuals(params, f, a, t, s)
         loss = jnp.mean(optax.huber_loss(r, delta=args.huber), axis=1) / args.huber
         return loss, jnp.linalg.norm(diff[:, :3], axis=1), jnp.linalg.norm(diff[:, 3:], axis=1)
 
     def evaluate(params, rows, chunk=65536):
+        """Mean loss and, per component, median and 90th-percentile errors over `rows`."""
         losses, dx, dv = [], [], []
         for s in range(0, len(rows), chunk):
             r = rows[s:s + chunk]
@@ -225,6 +258,7 @@ def main(argv=None):
         return metrics
 
     def summary(m):
+        """The median errors of `evaluate` per component, as one line."""
         return " | ".join(f"{n}: {m[n]['dx_median_kpc']:.3f} kpc {m[n]['dv_median_kms']:.2f} km/s"
                           for n in comp_names if n in m)
 

@@ -1,3 +1,13 @@
+"""
+The quasi-isothermal distribution function (qDF) of the disk (Binney & McMillan 2011) and its
+importance-sampling proposal.
+
+The qDF is a function of the actions (J_R, J_z, J_phi) in kpc km/s. It depends on the potential
+through the guiding radius R_c(|J_phi|) and the epicyclic frequencies there
+(`phoenix.distribution_functions.frequencies`), and is normalised to the disk mass, so it has
+five free parameters (`DISK_DF_PARAMS`): the scale length of the surface density, the scale
+lengths of the radial and vertical dispersions, and the two dispersions at R0.
+"""
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
@@ -40,28 +50,33 @@ def _check_disk_df_params(params: Dict) -> None:
 @jax.jit
 def Sigma_exp(Rc: ArrayLike, Rd: ArrayLike, mass: ArrayLike) -> Float[Array, "..."]:
     """Exponential surface density of a disk of mass `mass`, Sigma(Rc) = mass / (2 pi Rd^2)
-    * exp(-Rc/Rd); its value at R0 is Sigma0 = mass * exp(-R0/Rd) / (2 pi Rd^2)"""
+    * exp(-Rc/Rd), in Msun / kpc^2 for Rc, Rd in kpc and mass in Msun; its value at R0 is
+    Sigma0 = mass * exp(-R0/Rd) / (2 pi Rd^2)."""
     Rc, Rd, mass = map(jnp.asarray, (Rc, Rd, mass))
     Rd = jnp.clip(Rd, 1e-12)
     return mass / (2.0 * jnp.pi * Rd**2) * jnp.exp(-Rc / Rd)
 
 @jax.jit
 def sigmaR_of_Rc(Rc: ArrayLike, RsigR: ArrayLike, sigmaR0_R0: ArrayLike) -> Float[Array, "..."]:
-    """Radial velocity dispersion profile sigmaR(Rc) = sigmaR0_R0 * exp((R0-Rc)/RsigR)"""
+    """Radial velocity dispersion profile sigmaR(Rc) = sigmaR0_R0 * exp((R0-Rc)/RsigR) in km/s,
+    with sigmaR0_R0 its value at the reference radius R0; floored at 1e-3 km/s."""
     Rc, RsigR, sigmaR0_R0 = map(jnp.asarray, (Rc, RsigR, sigmaR0_R0))
     sigmaR_val = sigmaR0_R0 * jnp.exp((R0 - Rc) / jnp.clip(RsigR, 1e-3))
     return jnp.clip(sigmaR_val, 1e-3)
 
 @jax.jit
 def sigmaz_of_Rc(Rc: ArrayLike, RsigZ: ArrayLike, sigmaz0_R0: ArrayLike) -> Float[Array, "..."]:
-    """Vertical velocity dispersion profile sigmaz(Rc) = sigmaz0_R0 * exp((R0-Rc)/RsigZ)"""
+    """Vertical velocity dispersion profile sigmaz(Rc) = sigmaz0_R0 * exp((R0-Rc)/RsigZ) in km/s,
+    with sigmaz0_R0 its value at the reference radius R0; floored at 1e-3 km/s."""
     Rc, RsigZ, sigmaz0_R0 = map(jnp.asarray, (Rc, RsigZ, sigmaz0_R0))
     sigmaz_val = sigmaz0_R0 * jnp.exp((R0 - Rc) / jnp.clip(RsigZ, 1e-3))
     return jnp.clip(sigmaz_val, 1e-3)
 
 @jax.jit
 def sigma_age(sigma_ref: ArrayLike, tau: ArrayLike, tau1: ArrayLike, taum: ArrayLike, beta: ArrayLike) -> Float[Array, "..."]:
-    """Age-velocity dispersion relation sigma(tau) = sigma_ref * ((tau + tau1) / (taum + tau1))**beta"""
+    """Age-velocity dispersion relation sigma(tau) = sigma_ref * ((tau + tau1) / (taum + tau1))**beta
+    of stars of age tau, with sigma_ref the dispersion at the age taum; not used by the
+    single-population qDF of the pipeline."""
     sigma_ref, tau, tau1, taum, beta = map(jnp.asarray, (sigma_ref, tau, tau1, taum, beta))
     return sigma_ref * ((tau + tau1) / jnp.clip(taum + tau1, 1e-5))**beta
 
@@ -166,7 +181,7 @@ def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
     Parameters
     ----------
     Phi_xyz : Callable
-        Potential function Phi(x, y, z, *theta).
+        Potential function ``Phi(x, y, z, *theta)``.
     theta : tuple
         Additional parameters for the potential.
     params : dict
@@ -216,6 +231,7 @@ def qdf_proposal(Phi_xyz: Callable, theta: tuple, params: Dict,
                              Lz_scale, 2.0 * Rd * vc0 / Lz_shape)
 
     def sample(key: jax.Array, n: int):
+        """n candidate actions (J_R, J_z, L_z), shape (n, 3), and their log proposal density."""
         # The first three keys are those of split(key, 3), so |Lz|, J_R and J_z are the draws
         # the proposal made before it drew the sense of rotation.
         k_L, k_R, k_z, k_s = jax.random.split(key, 4)

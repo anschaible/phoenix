@@ -15,13 +15,14 @@ from flax.serialization import to_bytes
 from phoenix.distribution_functions.frequencies import Rc_from_Lz
 from phoenix.potentials.combined import total_potential_raw
 from phoenix.surrogate import model
-from phoenix.surrogate.mapper import DEFAULT_WEIGHTS, LEGACY_WEIGHTS, PhoenixMapper
+from phoenix.surrogate.mapper import DEFAULT_WEIGHTS, PhoenixMapper
 
 POT = jnp.array([10.0, 20.0, 0.5, 3.0, 0.3, 0.1, 1.0])     # network convention (1e11 Msun)
 POT_PHYS = (1e12, 20.0, 5e10, 3.0, 0.3, 1e10, 1.0)
 
 
 def random_params(hidden=32, blocks=2, seed=0):
+    """A small CoefficientNet with random weights, including a non-zero output layer."""
     net = model.CoefficientNet(hidden=hidden, blocks=blocks)
     params = dict(net.init(jax.random.PRNGKey(seed), jnp.zeros((1, model.N_FEATURES)))["params"])
     last = sorted(k for k in params if k.startswith("Dense"))[-1]   # zero-initialised output
@@ -33,6 +34,7 @@ def random_params(hidden=32, blocks=2, seed=0):
 
 @pytest.fixture(scope="module")
 def surrogate():
+    """The full map (J, theta, potential) -> (x, v) with random weights, jitted."""
     net, params = random_params()
     mean, std = jnp.zeros(model.N_FEATURES), jnp.ones(model.N_FEATURES)
     return jax.jit(lambda J, th, p: model.forward(net, params, mean, std, J, th, p))
@@ -40,6 +42,7 @@ def surrogate():
 
 @pytest.fixture(scope="module")
 def orbits():
+    """300 random orbits, prograde and retrograde: actions, angles and the potential POT."""
     rng = np.random.default_rng(0)
     n = 300
     J = jnp.asarray(np.column_stack([rng.exponential(50, n), rng.exponential(20, n),
@@ -130,12 +133,15 @@ def test_gradients_are_finite(surrogate, orbits):
     assert np.all(np.isfinite(gJ))
 
 
-def _write(tmp_path, net, params, hidden, blocks):
+def _write(tmp_path, net, params, hidden, blocks, training_box=None):
+    """Saves `params` with metadata claiming `hidden` x `blocks` and the potential box
+    `training_box` (default: an M_halo range only); returns the msgpack path."""
     path = tmp_path / "net.msgpack"
     path.write_bytes(to_bytes(params))
     meta = {"architecture": model.ARCHITECTURE, "hidden": hidden, "blocks": blocks,
             "feature_mean": [0.0] * model.N_FEATURES, "feature_std": [1.0] * model.N_FEATURES,
-            "j_max": [2500.0, 2500.0, 7000.0], "training_box": {"M_halo": [3e11, 5e12]}}
+            "j_max": [2500.0, 2500.0, 7000.0],
+            "training_box": training_box or {"M_halo": [3e11, 5e12]}}
     path.with_suffix(".json").write_text(json.dumps(meta))
     return path
 
@@ -158,16 +164,24 @@ def test_mapper_rejects_weights_of_another_architecture(tmp_path):
         PhoenixMapper(path)
 
 
-def test_legacy_mapper_loads():
-    mapper = PhoenixMapper(LEGACY_WEIGHTS)
-    assert mapper.architecture == "legacy_mlp"
-    xv = mapper.map_to_phase_space(jnp.ones((4, 3)) * 100.0, jnp.ones((4, 3)), jnp.tile(POT, (4, 1)))
-    assert xv.shape == (4, 6) and np.all(np.isfinite(xv))
+def test_mapper_rejects_an_unknown_architecture(tmp_path):
+    """Metadata of any architecture but the symmetric network are rejected."""
+    net, params = random_params(hidden=32, blocks=2)
+    path = _write(tmp_path, net, params, 32, 2)
+    meta = json.loads(path.with_suffix(".json").read_text())
+    path.with_suffix(".json").write_text(json.dumps(dict(meta, architecture="plain_mlp")))
+    with pytest.raises(ValueError, match="Unknown surrogate architecture"):
+        PhoenixMapper(path)
 
 
-def test_old_import_path_still_works():
-    from phoenix.actions_to_phasespace.actions_to_phasespace_nn import PhoenixMapper as Old
-    assert Old is PhoenixMapper
+def test_mapper_without_an_installed_network_says_how_to_train_one(tmp_path, monkeypatch):
+    """Without installed weights there is nothing to fall back to: a clear error instead."""
+    from phoenix.surrogate import mapper as mapper_module
+    monkeypatch.setattr(mapper_module, "DEFAULT_WEIGHTS", tmp_path / "missing.msgpack")
+    with pytest.raises(FileNotFoundError, match="phoenix.surrogate.train --install"):
+        PhoenixMapper()
+    with pytest.raises(FileNotFoundError, match="phoenix.surrogate.train --install"):
+        mapper_module.installed_metadata()
 
 
 def test_data_generation_and_training_end_to_end(tmp_path):
@@ -201,9 +215,7 @@ def test_installed_surrogate_matches_agama():
     """The installed network against Agama at the toy galaxy's potential (not a training potential)."""
     pytest.importorskip("agama")
     from phoenix.surrogate.validate import compare_with_agama
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")      # the default must not fall back to the legacy network
-        mapper = PhoenixMapper()
+    mapper = PhoenixMapper()
     rep = compare_with_agama(mapper, n_disk=1000, n_spheroid=1000, n_jacobian=200)
     assert rep["disk"]["dx_kpc"]["median"] < 0.05 and rep["disk"]["dv_kms"]["median"] < 3.0
     assert rep["bulge"]["dx_kpc"]["median"] < 0.05 and rep["bulge"]["dv_kms"]["median"] < 6.0
@@ -213,10 +225,12 @@ def test_installed_surrogate_matches_agama():
         assert rep[comp]["abs_log10_det"]["median"] < 0.03
 
 
-def test_mapper_warns_outside_the_training_box():
+def test_mapper_warns_outside_the_training_box(tmp_path):
     """A potential outside `training_bounds` (here no bulge) is extrapolation: warn, for
     concrete inputs; inside jit or a gradient there is nothing to check."""
-    mapper = PhoenixMapper(LEGACY_WEIGHTS)
+    net, params = random_params(hidden=32, blocks=2)
+    box = {"M_halo": [5e11, 3e12], "M_bulge": [2.5e8, 6e10]}
+    mapper = PhoenixMapper(_write(tmp_path, net, params, 32, 2, training_box=box))
     J, th = jnp.ones((3, 3)) * 100.0, jnp.ones((3, 3))
     with warnings.catch_warnings():
         warnings.simplefilter("error")

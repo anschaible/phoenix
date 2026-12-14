@@ -1,3 +1,14 @@
+"""
+The Poisson self-consistency penalty: how far the density of the DF-sampled tracers is from the
+density that sources the potential, rho = Laplace(Phi) / (4 pi G).
+
+Both densities are evaluated on a grid of pixels in the plane y = 0 (`poisson_density_grids`):
+the tracers' as a 3D Gaussian kernel density estimate, the potential's by automatic
+differentiation (`get_density_from_potential`), smoothed with the same kernel.
+`compute_poisson_penalty` is the mean squared difference of their logarithms over the pixels
+the tracers populate. The pipeline compares the tracers with the baryonic (disk + bulge)
+potential only, since they carry the disk and bulge mass but not the halo's.
+"""
 import jax
 import jax.numpy as jnp
 from typing import Callable
@@ -61,8 +72,10 @@ def get_density_from_potential(potential_fn: Callable, G: float = G_phoenix):
         evaluates the exact mass density at the given coordinates.
     """
     def rho_fn(x, y, z, *params):
+        """The density Laplace(Phi) / (4 pi G) at one point (x, y, z)."""
         # Wrap the coordinates into a single vector for the Hessian
         def phi_vec(pos):
+            """Phi at the position vector pos = (x, y, z)."""
             return potential_fn(pos[0], pos[1], pos[2], *params)
         
         # jax.hessian computes the 3x3 matrix of second spatial derivatives
@@ -148,6 +161,7 @@ def poisson_density_grids(
         node_w = jnp.asarray((wx * wy * wz).ravel())
 
         def _rho_shifted(off):
+            """The analytic density at every pixel centre shifted by off = (dx, dy, dz)."""
             return jax.vmap(
                 lambda x_val, z_val: rho_fn(x_val + off[0], off[1], z_val + off[2],
                                             *potential_params)
@@ -199,9 +213,11 @@ def compute_poisson_penalty(
     are those of `poisson_density_grids`.
 
     Args:
-        x, y, z (Array): Arrays of particle coordinates from the NN mapped phase-space.
-        weights (Array): Array of particle masses/weights.
-        potential_fn (Callable): The gravitational potential function.
+        x, y, z (Array): Arrays of particle coordinates from the NN mapped phase-space (kpc).
+        weights (Array): Array of particle masses/weights (the MASS weights, Msun).
+        potential_fn (Callable): The gravitational potential function, with signature
+            `potential_fn(x, y, z, *potential_params)`; a static argument of the jit, so pass
+            a module-level function such as `combined.baryonic_potential_raw`.
         potential_params (tuple): Parameters to pass into the potential function.
         G (float, optional): Gravitational constant. Defaults to the physical
             `phoenix.constants.G`, so the analytic density comes out in the same

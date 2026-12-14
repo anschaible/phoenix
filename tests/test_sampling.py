@@ -1,3 +1,8 @@
+"""Tests of the action-space samplers (phoenix.distribution_functions.sampling) and of the
+proposals of the disk and bulge DFs: the soft-acceptance sampler, importance sampling (weights,
+unbiasedness, gradients where the DF underflows), the effective sample size, and the qDF and
+double-power-law proposals (efficiency, retrograde orbits, exact proportionality, gradients).
+"""
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -21,7 +26,7 @@ from jax.scipy.special import betainc
 
 
 def _simple_df(jr, jz, lz, Phi_xyz, theta, params):
-    # simple, deterministic DF: linear combination of actions
+    """A simple, deterministic DF: a linear combination of the actions."""
     return jr + 2.0 * jz + 0.1 * lz
 
 
@@ -293,6 +298,7 @@ def test_effective_sample_size_limits():
 # disk.qdf_proposal
 # ==============================================================================
 def _disk_potential(x, y, z):
+    """NFW halo + Miyamoto-Nagai disk of the toy galaxy, without the bulge."""
     return nfw_potential(x, y, z, 1e12, 20.0) + miyamoto_nagai_potential(x, y, z, 5e10, 3.0, 0.3)
 
 
@@ -302,6 +308,7 @@ QDF_MASS = 5e10
 
 
 def _disk_df(jr, jz, jphi, Phi_xyz, theta, params):
+    """The qDF of mass QDF_MASS, with the samplers' signature."""
     return f_disc_from_params(jr, jz, jphi, Phi_xyz, theta, params, QDF_MASS)
 
 
@@ -383,6 +390,7 @@ DPL_MASS = 1e10
 
 
 def _spheroid_df(jr, jz, jphi, Phi_xyz, theta, params):
+    """The double power law of mass DPL_MASS, with the samplers' signature."""
     return f_double_power_law(jr, jz, jphi, params, DPL_MASS)
 
 

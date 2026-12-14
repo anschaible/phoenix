@@ -1,10 +1,21 @@
+"""
+Circular velocity, angular frequency, epicyclic frequencies and guiding radius of an
+axisymmetric potential, by automatic differentiation of the potential (following Binney &
+Tremaine, Galactic Dynamics, Sec. 3.2.3):
+
+    v_c^2 = R dPhi/dR,   Omega = v_c / R,   kappa^2 = R dOmega^2/dR + 4 Omega^2,
+    nu^2 = d^2Phi/dz^2 at z = 0,   R_c(L_z): R_c v_c(R_c) = L_z.
+
+Every function takes a potential `Phi_xyz(x, y, z, *theta)` and its parameters `theta`, and
+evaluates it at y = 0, so the potential must be axisymmetric and symmetric about its midplane.
+The scalar cores `_*_scalar` take one radius; the public functions vmap them over arrays.
+Units: R in kpc, velocities in km/s, frequencies in km/s/kpc, L_z in kpc km/s.
+"""
 from typing import Callable
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from jaxtyping import Array, Float
-
-#Following the Galactic dynamics book by Binney
 
 # ---------- axisymmetric Phi(R,z) wrapper ----------
 def Phi_Rz_from_xyz(Phi_xyz: Callable, R: ArrayLike, z: ArrayLike, *theta: ArrayLike) -> Float[Array, "..."]:
@@ -14,7 +25,7 @@ def Phi_Rz_from_xyz(Phi_xyz: Callable, R: ArrayLike, z: ArrayLike, *theta: Array
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float or array
         Cylindrical radius  
     z : float or array
@@ -39,7 +50,7 @@ def _vcirc_scalar(Phi_xyz: Callable, R: Float[Array, ""], *theta: Array) -> Floa
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float
         Cylindrical radius
     theta : tuple of float
@@ -61,7 +72,7 @@ def _Omega_scalar(Phi_xyz: Callable, R: Float[Array, ""], *theta: Array) -> Floa
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float
         Cylindrical radius
     theta : tuple of float
@@ -81,7 +92,7 @@ def _kappa_scalar(Phi_xyz: Callable, R: Float[Array, ""], *theta: Array) -> Floa
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float
         Cylindrical radius
     theta : tuple of float  
@@ -105,7 +116,7 @@ def _nu_scalar(Phi_xyz: Callable, R: Float[Array, ""], *theta: Array) -> Float[A
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float
         Cylindrical radius
     theta : tuple of float
@@ -128,7 +139,7 @@ def vcirc(Phi_xyz: Callable, R: ArrayLike, *theta: ArrayLike) -> Float[Array, ".
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float or array
         Cylindrical radius
     theta : tuple of float or array
@@ -150,7 +161,7 @@ def Omega(Phi_xyz: Callable, R: ArrayLike, *theta: ArrayLike) -> Float[Array, ".
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float or array
         Cylindrical radius 
     theta : tuple of float or array
@@ -168,10 +179,11 @@ def Omega(Phi_xyz: Callable, R: ArrayLike, *theta: ArrayLike) -> Float[Array, ".
 def kappa(Phi_xyz: Callable, R: ArrayLike, *theta: ArrayLike) -> Float[Array, "..."]:
     """
     Radial epicyclic frequency kappa at radius R.
+
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float or array
         Cylindrical radius
     theta : tuple of float or array
@@ -193,7 +205,7 @@ def nu(Phi_xyz: Callable, R: ArrayLike, *theta: ArrayLike) -> Float[Array, "..."
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     R : float or array
         Cylindrical radius
     theta : tuple of float or array
@@ -221,6 +233,7 @@ def _Rc_scalar(Phi_xyz: Callable, Lz: Float[Array, ""], R_init: Float[Array, ""]
     g = jax.value_and_grad(lambda Rs: Rs * _vcirc_scalar(Phi_xyz, Rs, *theta) - Lz)
 
     def body(_, R):
+        """One damped Newton step: 70% of the step to the clipped Newton update."""
         gR, dgR = g(R)
         Rn = jnp.clip(R - gR / jnp.clip(dgR, 1e-12), 1e-3, 1e3 * jnp.maximum(1.0, R0))
         return 0.7 * Rn + 0.3 * R
@@ -230,23 +243,25 @@ def _Rc_scalar(Phi_xyz: Callable, Lz: Float[Array, ""], R_init: Float[Array, ""]
 
 def Rc_from_Lz(Phi_xyz: Callable, Lz: ArrayLike, R_init: ArrayLike, *theta: ArrayLike) -> Float[Array, "..."]:
     """
-    The guiding center radius Rc corresponding to angular momentum Lz.
+    The guiding center radius Rc corresponding to angular momentum Lz, the radius of the
+    circular orbit with Rc * vc(Rc) = Lz (30 damped Newton steps, see `_Rc_scalar`).
 
     Parameters
     ----------
     Phi_xyz : Callable
-        Gravitational potential function Phi(x, y, z, *theta)
+        Gravitational potential function ``Phi(x, y, z, *theta)``
     Lz : float or array
-        Angular momentum along z
+        Angular momentum along z (kpc km/s), positive
     R_init : float or array
-        Initial guess for Rc
+        Initial guess for Rc (kpc); broadcast against Lz
     theta : tuple of float or array
         Additional parameters for the potential
 
     Returns
     -------
     Rc : float or array
-        Guiding center radius corresponding to Lz
+        Guiding center radius corresponding to Lz (kpc), with the broadcast shape of Lz and
+        R_init
     """
     Lz = jnp.asarray(Lz); R_init = jnp.asarray(R_init)
     theta = tuple(jnp.asarray(t) for t in theta)

@@ -21,6 +21,7 @@ extensions = [
     "nbsphinx_link",
     "sphinx_mdinclude",
     "sphinx.ext.autodoc",
+    "sphinx.ext.napoleon",
     "sphinx_rtd_theme",
 ]
 
@@ -44,8 +45,28 @@ html_theme = 'sphinx_rtd_theme'
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path = []
 
+# The README, included as the introduction, shows the logo from the repository's root.
+html_extra_path = ["../phoenix_logo.png"]
+
 # The notebooks fit models for many minutes and need a trained surrogate: show them with the
 # outputs they were saved with instead of running them during the build.
 nbsphinx_execute = "never"
 # Document the modules without importing the heavy optional dependencies (Agama, autocvd).
 autodoc_mock_imports = ["agama", "autocvd"]
+
+# The docstrings use the Google ("Args:") and NumPy ("Parameters" + dashes) styles, and a few
+# NumPy-style sections of their own.
+napoleon_custom_sections = ["Model", "Posterior family", "Preconditioning",
+                            "Why not `sample_df_potential`"]
+
+
+def _escape_absolute_values(app, what, name, obj, options, lines):
+    """The docstrings write absolute values as |x|, which reST reads as a substitution."""
+    import re
+    for i, line in enumerate(lines):
+        lines[i] = re.sub(r"(?<![\\|`])\|([^|`\s][^|`]*?)\|(?![|_`])", r"\\|\1\\|", line)
+
+
+def setup(app):
+    """Registers the docstring hook above."""
+    app.connect("autodoc-process-docstring", _escape_absolute_values)

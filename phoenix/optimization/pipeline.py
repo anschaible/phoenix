@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from jax.flatten_util import ravel_pytree
 
 from phoenix.optimization.observables import (
     sample_and_map_particles,
@@ -38,6 +39,18 @@ from phoenix.potentials.combined import (  # noqa: F401
 # everything into log-space, unconstrained optimizers (like Adam) can safely 
 # update them while automatically enforcing positivity.
 def params_to_log(pot_params: dict, disk_df_params: dict, bulge_df_params: dict) -> dict:
+    """
+    The three parameter dicts as one pytree of natural logarithms, the coordinates the fits
+    work in.
+
+    Args:
+        pot_params (dict): Potential parameters (`combined.POTENTIAL_PARAM_NAMES`).
+        disk_df_params (dict): Disk DF parameters (`disk.DISK_DF_PARAMS`).
+        bulge_df_params (dict): Bulge DF parameters.
+
+    Returns:
+        dict: {'pot': {...}, 'disk': {...}, 'bulge': {...}}, the log of every value (float32).
+    """
     return {
         'pot': {k: jnp.log(jnp.asarray(v, dtype=jnp.float32)) for k, v in pot_params.items()},
         'disk': {k: jnp.log(jnp.asarray(v, dtype=jnp.float32)) for k, v in disk_df_params.items()},
@@ -46,6 +59,15 @@ def params_to_log(pot_params: dict, disk_df_params: dict, bulge_df_params: dict)
 
 
 def log_to_params(params_log: dict) -> tuple:
+    """
+    Inverse of `params_to_log`.
+
+    Args:
+        params_log (dict): {'pot': {...}, 'disk': {...}, 'bulge': {...}} of log-parameters.
+
+    Returns:
+        tuple: (pot_params, disk_df_params, bulge_df_params), each {name: exp(value)}.
+    """
     pot_params = {k: jnp.exp(v) for k, v in params_log['pot'].items()}
     disk_df_params = {k: jnp.exp(v) for k, v in params_log['disk'].items()}
     bulge_df_params = {k: jnp.exp(v) for k, v in params_log['bulge'].items()}
@@ -94,7 +116,17 @@ def resolve_param_bounds(mapper, param_bounds: dict = None) -> dict:
 
 
 def log_bounds_tree(params_log: dict, param_bounds: dict = None) -> tuple:
-    """Builds identical pytrees containing the log-space lower and upper bounds."""
+    """
+    Builds identical pytrees containing the log-space lower and upper bounds.
+
+    Args:
+        params_log (dict): Log-parameter pytree (`params_to_log`); only its structure is used.
+        param_bounds (dict, optional): {group: {name: (lo, hi)}} in physical units, covering
+            every parameter of `params_log`. Default `DEFAULT_PARAM_BOUNDS`.
+
+    Returns:
+        tuple: (log_lo, log_hi), two pytrees with the structure of `params_log`.
+    """
     param_bounds = param_bounds or DEFAULT_PARAM_BOUNDS
     log_lo, log_hi = {}, {}
     for group, group_log in params_log.items():
@@ -144,6 +176,8 @@ def make_observation(
         extent_x (float, optional): Physical half-width of the spatial grid. Defaults to 15.0.
         extent_z (float, optional): Physical half-height of the spatial grid. Defaults to 10.0.
         prng_seed (int, optional): Seed for particle generation. Defaults to 0.
+        inclination_deg (float, optional): Viewing inclination in degrees, 90 (default) is
+            edge-on; see `observables.project_to_sky`.
         ml_ratios (tuple, optional): `(Upsilon_disk, Upsilon_bulge)` mass-to-light
             ratios in solar units. When given, the mock is a surface-BRIGHTNESS map
             with LIGHT-weighted kinematics rather than a mass map -- the quantity a
@@ -167,7 +201,8 @@ def make_observation(
             terms vanish at the truth and nowhere else.
 
     Returns:
-        dict: JAX arrays containing the pristine mock observation maps ('mass', 'v_rot', 'sigma').
+        dict: JAX arrays containing the pristine mock observation maps ('mass', 'v_rot', 'sigma')
+            and the grid edges ('x_edges', 'z_edges'), as `observables.bin_maps` returns them.
             'mass' holds surface luminosity when `ml_ratios` is given.
     """
     maps = generate_edge_on_maps(
@@ -240,6 +275,12 @@ def add_observational_noise(maps: dict, errors: dict, seed: int = 0) -> dict:
     and sigma Gaussian noise of `errors['v_rot']` and `errors['sigma']` km/s. Unobserved pixels
     (infinite error) keep their noise-free values; they never enter the loss.
 
+    Args:
+        maps (dict): Noise-free maps ('mass', 'v_rot', 'sigma').
+        errors (dict): Their 1-sigma errors, as `observational_errors` returns them ('mass'
+            in dex, 'v_rot' and 'sigma' in km/s; inf for unobserved pixels).
+        seed (int, optional): Seed of the noise realisation. Defaults to 0.
+
     Returns:
         dict: The noisy maps, with every other key of `maps` (e.g. the grid edges) passed through.
     """
@@ -252,11 +293,6 @@ def add_observational_noise(maps: dict, errors: dict, seed: int = 0) -> dict:
                     else jnp.asarray(maps[key]) + eps)
     return out
 
-
-# ==============================================================================
-# LOSS: DATA FIT + DYNAMICAL SELF-CONSISTENCY (POISSON EQUATION)
-# ==============================================================================
-from jax.flatten_util import ravel_pytree
 
 # ==============================================================================
 # LOSS: DATA FIT + DYNAMICAL SELF-CONSISTENCY (POISSON EQUATION)
@@ -297,11 +333,12 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
                   pixel_weights=None, weight_mass: bool = False, error_maps: dict = None,
                   free_mass_to_light: bool = False):
     """
-    Computes the Mean Squared Error (MSE) between the model and observation maps.
-    
-    Evaluates only on pixels where the observed mass exceeds `mass_floor` to 
-    mimic realistic telescope signal-to-noise thresholds. Mass is compared in 
-    log-space, while velocities and dispersions are compared in normalized 
+    The data terms of the loss: the mean squared residuals between the model and observation
+    maps, one per map (mean chi^2 values when `error_maps` are given).
+
+    Evaluates only on pixels where the observed mass exceeds `mass_floor` to
+    mimic realistic telescope signal-to-noise thresholds. Mass is compared in
+    log-space, while velocities and dispersions are compared in normalized
     linear space.
 
     Args:
@@ -322,6 +359,9 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
             of the 558 observed cells, so at equal weight the optimizer trades them
             away for a marginally better fit off-plane. `None` (default) weights every
             pixel equally, reproducing the previous behaviour.
+        weight_mass (bool, optional): Apply `pixel_weights` to the mass term as well.
+            Default False: the mass term weights every observed pixel equally and
+            `pixel_weights` re-weight only the two kinematic terms.
         error_maps (dict, optional): Per-pixel 1-sigma uncertainties of the observation,
             'mass' in dex (of the first map) and 'v_rot', 'sigma' in km/s; any key may be
             missing. The residuals are then divided by them, so each loss is a mean chi^2,
@@ -336,7 +376,8 @@ def data_fit_loss(model_maps: dict, obs_maps: dict, mass_floor: float = 1e-3, ma
             False: the first map is compared in absolute terms, as a mass map.
 
     Returns:
-        tuple: (mass_loss, vrot_loss, sigma_loss)
+        tuple: (mass_loss, vrot_loss, sigma_loss), each the (weighted) mean of the squared,
+            scaled residuals over the observed pixels.
     """
     if mask is None:
         mask = obs_maps['mass'] > mass_floor
@@ -475,6 +516,21 @@ def make_loss_fn(
             stage. Without it, only the model is smoothed and the wide-bandwidth
             stages pull the fit away from the truth. `None` (default) disables the
             correction, reproducing the previous behaviour.
+        reg_weight (float, optional): Weight of a ridge prior in log-space,
+            `reg_weight * mean((params_log - reg_center_log)**2)` over all parameters,
+            added to the loss; see `fit`. 0 (default) disables it.
+        reg_center_log (dict, optional): The log-parameter pytree the ridge prior pulls
+            toward. Without it the prior is off.
+        mass_floor (float, optional): Pixels whose observed first map is at or below this
+            value are not fitted; it also softens the logarithm in the first map's residual.
+            Defaults to 1e-3, in the units of that map (see `fit`).
+        pixel_weights (Array, optional): Per-pixel weights of the data terms, e.g.
+            `feature_weight_map`; see `data_fit_loss`.
+        weight_mass (bool, optional): Apply `pixel_weights` to the mass term too; see
+            `data_fit_loss`. Defaults to False.
+        extra_mask (Array, optional): Boolean map of pixels to leave out of the fit (True =
+            excluded), e.g. a dust lane, or the unobserved pixels `~errors['mask']` of
+            `observational_errors`.
         ml_ratios (tuple, optional): `(Upsilon_disk, Upsilon_bulge)` mass-to-light
             ratios in solar units, applied to the tracer weights before binning so the
             model produces a surface-BRIGHTNESS map with LIGHT-weighted kinematics.
@@ -505,7 +561,9 @@ def make_loss_fn(
             importance proposals are built from; `None` builds them from `params_log`.
             The gradient never flows through it. With a fixed `proposal_log` the loss is
             a fixed function of `params_log` whose exact derivative is the gradient,
-            which is what `fit(proposal_refresh=None)` uses.
+            which is what `fit(proposal_refresh=None)` uses. `aux_dict` holds the terms
+            'mass_loss', 'vrot_loss', 'sigma_loss' and 'poisson_penalty' (before
+            `loss_weights` are applied), the ridge term 'reg' and the 'model_maps'.
     """
     poisson_kwargs = poisson_kwargs or {}
     w_mass, w_vrot, w_sigma, w_poisson = loss_weights
@@ -528,6 +586,7 @@ def make_loss_fn(
         data_mask = data_mask & jnp.logical_not(jnp.asarray(extra_mask))
 
     def loss_fn(params_log, soft_bin_h=None, proposal_log=None):
+        """The weighted loss at `params_log` and its terms; see the Returns section above."""
         pot_params, disk_df_params, bulge_df_params = log_to_params(params_log)
         proposal_params = None if proposal_log is None else log_to_params(proposal_log)
 
@@ -660,6 +719,7 @@ def fit(
 
     Optimization is performed entirely in log-space to ensure parameters remain 
     strictly positive and well-conditioned. Two stabilizers are applied per step:
+
       1. Gradient clipping (global norm) to prevent catastrophic overshoots on 
          steep loss surfaces.
       2. Parameter clipping (via `param_bounds`) to prevent unconstrained "sloppy" 
@@ -680,7 +740,8 @@ def fit(
         loss_weights (tuple, optional): Weights for (mass, v_rot, sigma, poisson). 
             Defaults to (1.0, 1.0, 1.0, 0.1).
         poisson_kwargs (dict, optional): Extra arguments for the Poisson penalty.
-        learning_rate (float, optional): Adam optimizer learning rate. Defaults to 0.02.
+        learning_rate (float or optax schedule, optional): Adam optimizer learning rate.
+            Defaults to 0.02.
         n_steps (int, optional): Total optimization iterations. Defaults to 300.
         grad_clip_norm (float, optional): Maximum gradient norm. Defaults to 1.0.
         param_bounds (dict, optional): Pytree of (min, max) physical bounds. Default:
@@ -691,6 +752,9 @@ def fit(
             Prevents flat gradients when the initial model is far from the data. 
             Defaults to None (fixed bandwidth).
         spheroid_corotation (float, optional): Bulge rotation fraction. Defaults to 0.5.
+        inclination_deg (float, optional): Viewing inclination in degrees; 90 (default) is
+            edge-on. See `make_loss_fn`.
+        sampler (str, optional): 'importance' (default) or 'soft'; see `make_loss_fn`.
         obs_bandwidth (float, optional): The KDE bandwidth `obs_maps` was binned
             with (kpc). Strongly recommended together with `anneal_bandwidth`: it
             blurs the observation to the model's current resolution so each
@@ -731,6 +795,12 @@ def fit(
         anneal_min_blur_pixels (float, optional): The switch point, in pixels: the ramp
             stops once the required blur would fall below this many pixels. Defaults to
             0.5, comfortably above the regime where the discrete kernel degrades.
+        pixel_weights (Array, optional): Per-pixel weights of the data terms, forwarded to
+            `make_loss_fn`; see `data_fit_loss`.
+        weight_mass (bool, optional): Apply `pixel_weights` to the mass term too; see
+            `data_fit_loss`.
+        extra_mask (Array, optional): Boolean map of pixels to leave out of the fit (True =
+            excluded), forwarded to `make_loss_fn`.
         ml_ratios (tuple, optional): `(Upsilon_disk, Upsilon_bulge)` mass-to-light
             ratios, forwarded to `make_loss_fn`. Pass this whenever `obs_maps` is
             photometric rather than a mass map. See `make_loss_fn`.
@@ -770,7 +840,12 @@ def fit(
             - 'pot_params': Final potential parameters.
             - 'disk_df_params': Final disk parameters.
             - 'bulge_df_params': Final bulge parameters.
-            - 'history': Per-iteration telemetry (losses and parameter states).
+            - 'history': Per-iteration telemetry, lists with one entry per step: 'loss',
+              'mass_loss', 'vrot_loss', 'sigma_loss', 'poisson_penalty', 'reg' and the
+              parameters after the step ('pot_params', 'disk_df_params', 'bulge_df_params').
+            - 'nan_steps': Number of steps with a non-finite gradient entry (zeroed; a
+              warning is raised when it exceeds 10% of the steps).
+            - 'nan_grads_total': Number of gradient entries zeroed over the run.
     """
     if proposal_refresh is not None and proposal_refresh < 1:
         raise ValueError("fit: proposal_refresh must be a positive int or None.")
@@ -837,6 +912,8 @@ def fit(
     # 4. JIT-Compiled Optimizer Step
     @jax.jit
     def step(params_log, opt_state, soft_bin_h, proposal_log):
+        """One Adam step; returns the new parameters and state, the loss, its terms and the
+        number of non-finite gradient entries."""
         # Forward pass & Gradients (with respect to params_log only)
         (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(
             params_log, soft_bin_h, proposal_log)
@@ -1040,6 +1117,7 @@ def make_self_consistent_truth(
     log_lo, log_hi = log_bounds_tree(params_log, resolve_param_bounds(mapper, param_bounds))
 
     def penalty_fn(params_log, proposal_log):
+        """The Poisson penalty of the tracers sampled at `params_log`."""
         pp, dd, bb = log_to_params(params_log)
         x, y, z, vx, vy, vz, w = sample_and_map_particles(
             mapper, pp, dd, bb, N_disk=N_disk, N_bulge=N_bulge,
@@ -1059,6 +1137,7 @@ def make_self_consistent_truth(
 
     @jax.jit
     def step(params_log, opt_state, proposal_log):
+        """One Adam step on the penalty, moving only `tune_params`."""
         penalty, grads = jax.value_and_grad(penalty_fn)(params_log, proposal_log)
 
         # Same non-finite guard as in `fit` (see the comment there).
@@ -1080,6 +1159,7 @@ def make_self_consistent_truth(
         return params_log, opt_state, penalty
 
     def refresh_due(i):
+        """Whether the proposals are rebuilt before step i."""
         return proposal_refresh is not None and i % proposal_refresh == 0
 
     history = []
@@ -1130,19 +1210,27 @@ def fit_multistart(
     robust, and the spread across restarts is itself a useful diagnostic of how
     well each parameter is constrained by the data.
 
-    Parameters
-    ----------
-    n_restarts : total number of optimization runs.
-    restart_log_sigma : fractional (log-space) scatter applied to the supplied
-        initial guess to seed each additional restart. ~0.4 corresponds to a
-        typical multiplicative perturbation of e^0.4 ~ 1.5x.
-    include_given_init : if True, the first run uses the supplied initial guess
-        verbatim (unscattered); the remaining runs are scattered around it.
+    Args:
+        mapper: The Phoenix neural network surrogate.
+        obs_maps (dict): The target observed maps ('mass', 'v_rot', 'sigma').
+        init_pot_params, init_disk_df_params, init_bulge_df_params (dict): The initial
+            guess the restarts are scattered around.
+        n_restarts (int, optional): Total number of optimization runs. Defaults to 6.
+        restart_log_sigma (float, optional): Fractional (log-space) scatter applied to
+            every parameter of the initial guess to seed each additional restart. ~0.4
+            corresponds to a typical multiplicative perturbation of e^0.4 ~ 1.5x.
+        restart_seed (int, optional): Seed of the scatter, so a set of restarts is
+            reproducible. Defaults to 0.
+        include_given_init (bool, optional): If True (default), the first run uses the
+            supplied initial guess verbatim (unscattered); the remaining runs are
+            scattered around it.
+        **fit_kwargs: Every other argument of `fit`, shared by all runs.
 
-    Returns the best run's result dict (same schema as `fit`), augmented with:
-        'all_runs'      : list of every run's result dict
-        'final_losses'  : list of each run's final loss
-        'best_index'    : index of the returned (best) run
+    Returns:
+        dict: The best run's result dict (same schema as `fit`), augmented with:
+            - 'all_runs': list of every run's result dict
+            - 'final_losses': list of each run's final loss (inf for a run that ended in NaN)
+            - 'best_index': index of the returned (best) run
     """
     rng = np.random.default_rng(restart_seed)
     all_runs, final_losses = [], []
@@ -1255,10 +1343,12 @@ def fit_vi(
       - Unconstrained variables `u = log(params)`, the same log-space `fit` works in.
       - Gaussian likelihood on the maps over the observed footprint, using the SAME
         residual definitions as `data_fit_loss` so the posterior sits on the objective
-        the point-estimate fit minimized:
+        the point-estimate fit minimized::
+
             mass  : (log10 model - log10 obs) / noise_mass_dex     [dex]
             v_rot : (model - obs) / noise_v                        [km/s]
             sigma : (model - obs) / noise_sigma                    [km/s]
+
         log L = -0.5 * sum_pixels chi2. Unlike `data_fit_loss` these are SUMS, not
         means: a mean is not a log-likelihood, and dividing by the pixel count would
         make the posterior width independent of how much data there is. With
@@ -1322,12 +1412,29 @@ def fit_vi(
     actually found; the preconditioner is measured there too.
 
     Args:
-        frozen_params (tuple, optional): Parameters excluded from inference and held
-            at their initial value; default `DEFAULT_FROZEN_PARAMS`, as in `fit`. Pass the
-            same set `fit` froze: parameters with (numerically) zero gradient carry no
-            information, so their "posterior" is exactly the prior, and including them
-            only adds meaningless panels to a corner plot and ill-conditioned dimensions
-            to the covariance.
+        mapper: The Phoenix neural network surrogate.
+        obs_maps (dict): The observed maps ('mass', 'v_rot', 'sigma').
+        init_pot_params, init_disk_df_params, init_bulge_df_params (dict): The initial
+            point, normally the result of `fit`. VI starts there, the preconditioner is
+            measured there, and it is the default centre of the prior and of the
+            importance proposals.
+        N_disk, N_bulge (int, optional): Tracer particles per component. Defaults to 5_000.
+        grid_size, extent_x, extent_z: The map grid, as in `fit`.
+        prng_seed (int, optional): Seed of the DF sampling, fixed for the whole run (see
+            Notes). Defaults to 123.
+        soft_bin_h (float, optional): KDE bandwidth of the model maps (kpc); `None` uses the
+            default of `observables.bin_maps`. Pass the final bandwidth of an annealed fit.
+        mass_floor (float, optional): Detection floor of the first map, as in `fit`.
+        spheroid_corotation, inclination_deg, sampler, ml_ratios: As in `fit`.
+        extra_mask (Array, optional): Boolean map of pixels left out of the likelihood
+            (True = excluded), as in `fit`.
+        pixel_weights (Array, optional): Per-pixel weights of the chi^2 sums, applied to
+            all three maps.
+        use_terms (tuple, optional): The maps in the likelihood, any of 'mass', 'v_rot' and
+            'sigma'. Default: all three.
+        noise_mass_dex, noise_v, noise_sigma (float, optional): Constant 1-sigma noise of the
+            three maps (dex, km/s, km/s), used where `error_maps` gives none. Defaults to
+            0.05, 10 and 10.
         error_maps (dict, optional): Per-pixel 1-sigma errors of `obs_maps` ('mass' in
             dex, 'v_rot' and 'sigma' in km/s), as `fit` takes them; a missing key keeps
             its constant noise level. Unobserved pixels may carry any value (inf).
@@ -1341,28 +1448,56 @@ def fit_vi(
             `-0.5 * poisson_weight * penalty` is added to the log-likelihood. For a fit
             with `loss_weights=(1, 1, 1, w_P)` and n observed pixels this is `n * w_P`
             (= n_P / tau^2). Exclusive with `poisson_tol`.
+        poisson_kwargs (dict, optional): Passed to `compute_poisson_penalty`.
+        prior_log_std (float, optional): Width of the Gaussian prior on each log-parameter
+            (natural log). Defaults to 2. It also caps the preconditioner's scales.
+        prior_center_log (dict, optional): Centre of the prior, a log-parameter pytree
+            (`params_to_log`). Default: the initial point.
+        frozen_params (tuple, optional): Parameters excluded from inference and held
+            at their initial value; default `DEFAULT_FROZEN_PARAMS`, as in `fit`. Pass the
+            same set `fit` froze: parameters with (numerically) zero gradient carry no
+            information, so their "posterior" is exactly the prior, and including them
+            only adds meaningless panels to a corner plot and ill-conditioned dimensions
+            to the covariance.
+        full_rank (bool, optional): Dense (True, default) or diagonal posterior covariance;
+            see Posterior family.
+        precondition (bool, optional): Whiten with the diagonal curvature at the initial
+            point (default True); see Preconditioning.
         precondition_cov (tuple, optional): `(names, cov)`, a covariance matrix of the
             log-parameters `names` (bare names, any order, covering exactly the free
             parameters) to whiten with, instead of the diagonal curvature estimate of
             `precondition` (see Preconditioning).
-        lr_decay (float, optional): Final learning rate as a fraction of
-            `learning_rate` (exponential schedule). Stochastic VI does not converge at
-            a fixed step size -- it reaches a noise ball and rattles around inside it.
         mc_remat (bool, optional): Rematerialize (gradient-checkpoint) each Monte
             Carlo draw of the ELBO rather than storing its forward pass. Trades ~1
             extra forward evaluation per draw for a factor-`n_mc` reduction in peak
             memory. Needed at n_mc >= 4 once `poisson_tol` puts the self-consistency
             tensor in the likelihood. Set False only if memory is plentiful and the
             extra recomputation matters.
+        precond_delta (float, optional): Step of the finite-difference curvature, in
+            log-space; a parameter closer than this to a bound counts as 'at_bound'.
+            Defaults to 0.01.
+        init_post_std (float, optional): Initial posterior width in whitened coordinates.
+            Defaults to 0.3.
+        n_mc (int, optional): Monte Carlo draws per ELBO estimate. Defaults to 4.
+        learning_rate (float, optional): Initial Adam learning rate. Defaults to 0.05.
+        lr_decay (float, optional): Final learning rate as a fraction of
+            `learning_rate` (exponential schedule). Stochastic VI does not converge at
+            a fixed step size -- it reaches a noise ball and rattles around inside it.
         avg_frac (float, optional): Fraction of the run, at the end, over which the
             variational parameters are averaged (Polyak averaging). This is what
             removes the residual MC jitter from the reported posterior. 0 disables it.
-        n_posterior_samples (int, optional): Draws returned in `samples_log` /
-            `samples`, for corner plots and derived quantities.
+        n_steps (int, optional): Optimization steps. Defaults to 400.
+        grad_clip_norm (float, optional): Global-norm gradient clip. Defaults to 5.
+        vi_seed (int, optional): Seed of the variational draws and of the returned samples.
         param_bounds (dict, optional): Pytree of (min, max) physical bounds; every draw is
             clipped to them before the model is evaluated. Default as in `fit`:
             `DEFAULT_PARAM_BOUNDS` with the potential bounded to the surrogate's training box
             (`resolve_param_bounds`), outside of which the network extrapolates.
+        n_posterior_samples (int, optional): Draws returned in `samples_log` /
+            `samples`, for corner plots and derived quantities.
+        progress_every (int, optional): Print the ELBO every this many steps (and, with
+            `precondition`, the preconditioner's scales at the start). `None` (default)
+            prints nothing.
         proposal_params (tuple, optional): `(pot_params, disk_df_params,
             bulge_df_params)` to build the importance proposals from, held for the
             whole run. Default: the initial parameters.
@@ -1377,7 +1512,8 @@ def fit_vi(
             - 'corr_log'     : correlation matrix
             - 'samples_log'  : (n_posterior_samples, D_free) draws in log-space
             - 'samples'      : the same draws in physical units (exp)
-            - 'posterior'    : per-parameter median / +-1 sigma band, by group
+            - 'posterior'    : per-parameter 'median', +-1 sigma band ('lo', 'hi') and
+                               'log_std', by group
             - 'pot_params', 'disk_df_params', 'bulge_df_params': posterior median
             - 'precond_scale': the whitening scales `s` (with `precondition_cov`: the
                                square roots of its diagonal)
@@ -1385,8 +1521,11 @@ def fit_vi(
                                on a physical bound. The posterior there is a TRUNCATED
                                Gaussian reported as an untruncated one, so its width is
                                not trustworthy -- surface these rather than read them.
+            - 'scale_tril'   : Cholesky factor of 'cov_log'
             - 'elbo_hist'    : ELBO per step
             - 'frozen'       : the values held fixed
+            - 'full_rank'    : the posterior family used
+            - 'nan_steps'    : steps with a non-finite ELBO gradient entry (zeroed)
     """
     poisson_kwargs = poisson_kwargs or {}
     if poisson_tol is not None and poisson_weight is not None:
@@ -1451,6 +1590,7 @@ def fit_vi(
         proposal_params = (init_pot_params, init_disk_df_params, init_bulge_df_params)
 
     def log_likelihood(params_log):
+        """-chi^2 / 2 of the maps at `params_log`, plus the Poisson prior if requested."""
         pot_params, disk_df_params, bulge_df_params = log_to_params(params_log)
         x, y, z, vx, vy, vz, w = sample_and_map_particles(
             mapper, pot_params, disk_df_params, bulge_df_params,
@@ -1493,6 +1633,7 @@ def fit_vi(
         return ll
 
     def log_joint(u_free):
+        """Log-likelihood plus log-prior at the free log-parameters `u_free`."""
         u_full = _scatter(u_free)
         # Clip to the physical range before evaluating the model: a wide variational
         # draw can otherwise push a parameter into a regime where the surrogate or the
@@ -1526,6 +1667,7 @@ def fit_vi(
         scale = np.empty(D)
         for j in range(D):
             def f(t):
+                """The log-joint with parameter j moved by t from the initial point."""
                 return float(lj(u0_free + jnp.zeros(D).at[j].set(t)))
             d = precond_delta
             # `log_joint` clips its argument to the physical bounds, so it is FLAT
@@ -1555,6 +1697,7 @@ def fit_vi(
     # VI runs on whitened coordinates z, with u_free = u0_free + whiten @ z (whiten is
     # diag(scale) unless a full covariance was given).
     def log_joint_z(z):
+        """The log-joint in the whitened coordinates z."""
         return log_joint(u0_free + whiten_j @ z)
 
     # --------------------------------------------------------------------------
@@ -1583,6 +1726,7 @@ def fit_vi(
     _log_joint_mc = jax.checkpoint(log_joint_z) if mc_remat else log_joint_z
 
     def neg_elbo(vi, eps):
+        """Minus the ELBO of q = N(vi['mu'], L L^T), estimated from the standard normal draws eps."""
         L = scale_tril(vi)
         # E_q[log joint] by reparameterization.
         lj = 0.0
@@ -1601,6 +1745,7 @@ def fit_vi(
 
     @jax.jit
     def step(vi, opt_state, key):
+        """One Adam step on the ELBO with fresh draws from `key`."""
         eps = jax.random.normal(key, (n_mc, D))
         loss, grads = jax.value_and_grad(neg_elbo)(vi, eps)
         # One unlucky draw can land where the sampling graph produces a non-finite

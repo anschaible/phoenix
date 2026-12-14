@@ -1,3 +1,6 @@
+"""Tests of the analytic potentials (phoenix.potentials.potentials): values at the centre and
+at known points, vectorisation, and the NFW force at small radii.
+"""
 import numpy as np
 import jax
 import jax.numpy as jnp

@@ -32,12 +32,14 @@ NOMINAL_POTENTIAL = {"M_halo": 1e12, "a_halo": 20.0, "M_disk": 5e10, "a_disk": 3
 
 
 def _agama():
+    """The agama module, with its units set to Msun, kpc, km/s."""
     import agama
     agama.setUnits(mass=1, length=1, velocity=1)
     return agama
 
 
 def _quantiles(a):
+    """Median, 90th and 99th percentile of |a| over its finite entries."""
     a = np.abs(np.asarray(a, dtype=float))
     a = a[np.isfinite(a)]
     if a.size == 0:
@@ -47,6 +49,7 @@ def _quantiles(a):
 
 
 def _map(mapper, actions, angles, pot_params):
+    """The surrogate's (N, 6) phase-space points (float64 numpy) at actions and angles in one potential."""
     p = jnp.tile(network_potential_vector(pot_params), (len(actions), 1))
     return np.asarray(mapper.map_to_phase_space(jnp.asarray(actions, jnp.float32),
                                                 jnp.asarray(angles, jnp.float32), p), dtype=float)
@@ -54,6 +57,12 @@ def _map(mapper, actions, angles, pot_params):
 
 def reference_orbits(pot_params, n_disk=2000, n_spheroid=2000, seed=0, j_max=None):
     """Phase-space points of a disk and a bulge sampled by Agama, with their actions and angles.
+
+    The disk is a quasi-isothermal DF with Rdisk = a_disk, Hdisk = b_disk and sigma_R = 100 km/s
+    at the centre, the bulge a double power law with J0 = 100 kpc km/s and slopes 1.5 and 4.5.
+    `seed` seeds numpy only; Agama's sampler has its own random number generator
+    (`agama.setRandomSeed`), so the points depend on Agama's earlier draws in the process,
+    not on `seed`.
 
     Returns {component: (xv, actions, angles)}; points beyond `j_max` are dropped.
     """
@@ -69,7 +78,7 @@ def reference_orbits(pot_params, n_disk=2000, n_spheroid=2000, seed=0, j_max=Non
                                              slopeOut=4.5, steepness=1.0), n_spheroid),
     }
     out = {}
-    np.random.seed(seed)        # Agama's sampler uses numpy's global state
+    np.random.seed(seed)        # numpy only: Agama's sampler has its own random number generator
     for name, (df, n) in dfs.items():
         xv, _ = agama.GalaxyModel(pot, df, af).sample(n)
         J, th, _ = af(xv, angles=True)
@@ -101,6 +110,7 @@ def compare_with_agama(mapper, pot_params=None, n_disk=2000, n_spheroid=2000, n_
     pvec = network_potential_vector(pot_params)
 
     def single(Jth):
+        """The surrogate at one (J, theta) 6-vector, for the Jacobian."""
         return mapper.map_to_phase_space(Jth[None, :3], Jth[None, 3:], pvec[None, :])[0]
 
     jac = jax.jit(jax.vmap(jax.jacfwd(single)))
@@ -147,6 +157,7 @@ def _bucketed(fn):
     """Wraps a vectorised JAX function of an (N, 3) array for Agama: pads N to a power of two
     so a sampler that calls with many different N compiles only a few shapes."""
     def call(J):
+        """fn at the actions J (one row per point), as float64 numpy."""
         J = np.atleast_2d(np.asarray(J, dtype=np.float32))
         n = len(J)
         m = 1 << max(10, int(np.ceil(np.log2(max(n, 1)))))
@@ -165,6 +176,9 @@ def agama_population(pot_params, disk_df_params, bulge_df_params, N_disk=100_000
     (M_disk, M_bulge) in equal-mass particles. With `j_max` (e.g. `mapper.j_max`) particles with
     an action beyond it get weight 0 before the normalisation, as in the pipeline.
     `spheroid_corotation` is the fraction of bulge orbits with J_phi > 0, as in the pipeline.
+    `seed` seeds numpy only: Agama's sampler has its own random number generator
+    (`agama.setRandomSeed`), so two calls with different seeds in fresh processes give the same
+    population.
 
     Returns:
         (x, y, z, vx, vy, vz, weights) as numpy arrays, disk particles first.
@@ -184,10 +198,12 @@ def agama_population(pot_params, disk_df_params, bulge_df_params, N_disk=100_000
 
     @jax.jit
     def f_bulge(J):
+        """The bulge DF at (N, 3) actions, its prograde (J_phi >= 0) half weighted by
+        2 * spheroid_corotation and its retrograde half by 2 * (1 - spheroid_corotation)."""
         rot = jnp.where(J[:, 2] >= 0.0, 2.0 * spheroid_corotation, 2.0 * (1.0 - spheroid_corotation))
         return f_double_power_law(J[:, 0], J[:, 1], J[:, 2], bulge, pot_params["M_bulge"]) * rot
 
-    np.random.seed(seed)
+    np.random.seed(seed)        # numpy only: Agama's sampler has its own random number generator
     parts, weights = [], []
     for df, n, mass in ((f_disk, N_disk, pot_params["M_disk"]), (f_bulge, N_bulge, pot_params["M_bulge"])):
         xv, _ = agama.GalaxyModel(pot, _bucketed(df), af).sample(int(n))
@@ -205,7 +221,12 @@ def make_agama_observation(pot_params, disk_df_params, bulge_df_params, N_disk=1
                            N_bulge=100_000, grid_size=30, extent_x=15.0, extent_z=10.0, seed=0,
                            inclination_deg=90.0, ml_ratios=None, spheroid_corotation=0.5,
                            soft_bin_h=None, j_max=None):
-    """The maps of `agama_population`, binned like `pipeline.make_observation`."""
+    """The maps of `agama_population`, binned like `pipeline.make_observation`.
+
+    The arguments are those of `agama_population` and `pipeline.make_observation`
+    (`soft_bin_h` is the binning bandwidth, default as in `observables.bin_maps`); the result
+    has the keys of `observables.bin_maps`.
+    """
     from phoenix.optimization.observables import apply_mass_to_light, bin_maps, project_to_sky
     x, y, z, vx, vy, vz, w = agama_population(pot_params, disk_df_params, bulge_df_params,
                                               N_disk, N_bulge, seed, spheroid_corotation, j_max)
@@ -217,6 +238,7 @@ def make_agama_observation(pot_params, disk_df_params, bulge_df_params, N_disk=1
 
 
 def _random_potentials(bounds, n, seed):
+    """n potentials ({parameter: value}) drawn log-uniformly in the box `bounds`."""
     rng = np.random.default_rng(seed)
     lo = np.log([bounds[k][0] for k in POTENTIAL_PARAM_NAMES])
     hi = np.log([bounds[k][1] for k in POTENTIAL_PARAM_NAMES])
@@ -224,6 +246,7 @@ def _random_potentials(bounds, n, seed):
 
 
 def summary_line(label, rep):
+    """The main numbers of a `compare_with_agama` report as one line."""
     parts = [label]
     for name in ("disk", "bulge"):
         r = rep[name]
@@ -235,6 +258,8 @@ def summary_line(label, rep):
 
 
 def main(argv=None):
+    """Command line: the surrogate against Agama at NOMINAL_POTENTIAL and `--n-random` potentials
+    drawn from its training box; `python -m phoenix.surrogate.validate --help` lists the options."""
     from phoenix.surrogate.mapper import PhoenixMapper
     ap = argparse.ArgumentParser(description="Compare the Phoenix surrogate with Agama.")
     ap.add_argument("--weights", default=None, help="msgpack weights (default: the installed surrogate)")

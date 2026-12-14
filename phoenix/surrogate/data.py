@@ -71,6 +71,7 @@ def agama_potential(params):
 
 
 def _log_uniform(rng, lo, hi):
+    """One number drawn log-uniformly between lo and hi."""
     return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
 
 
@@ -84,6 +85,7 @@ def random_dfs(pot, rng):
         Rsigmar=Rdisk * rng.uniform(1.0, 3.0), sigmamin=1.0)
 
     def dpl(J0, slope_in, slope_out, steepness, aniso):
+        """Agama's DoublePowerLaw; aniso = (coefJrIn, coefJzIn, coefJrOut, coefJzOut)."""
         return agama.DistributionFunction(
             type="DoublePowerLaw", norm=1.0, J0=J0, slopeIn=slope_in, slopeOut=slope_out,
             steepness=steepness, coefJrIn=aniso[0], coefJzIn=aniso[1], coefJrOut=aniso[2],
@@ -142,13 +144,32 @@ def generate_potential(task):
 
 
 def _init_worker():
-    # One thread per process: the parallelism comes from the pool.
+    """Initialises a pool worker with one OpenMP thread: the parallelism comes from the pool."""
     os.environ["OMP_NUM_THREADS"] = "1"
 
 
 def generate(out, n_potentials=8192, counts=None, j_max=DEFAULT_J_MAX, r_max=DEFAULT_R_MAX,
              box=None, processes=8, seed=0):
-    """Writes the training set to `out` (HDF5); see the module docstring."""
+    """
+    Writes the training set to `out` (HDF5); see the module docstring for its content.
+
+    Args:
+        out: Path of the HDF5 file; its directory is created if needed.
+        n_potentials: Number of potentials, drawn log-uniformly in `box` (Sobol sequence).
+        counts: Points per potential of each component, {'disk': n, 'spheroid': n,
+            'broad': n}; default `DEFAULT_COUNTS`. Points beyond `j_max` or `r_max` are
+            dropped afterwards, so a potential contributes fewer.
+        j_max: Largest (J_R, J_z, |J_phi|) kept, in kpc km/s.
+        r_max: Largest radius kept, in kpc.
+        box: {parameter: (lo, hi)} box of the potentials; default `DEFAULT_BOX`.
+        processes: Worker processes (one potential at a time each).
+        seed: Seed of the potentials, of the train/validation/test split and of the DF
+            parameters. Agama's sampling of the points is not seeded by it (Agama has its
+            own random number generator).
+
+    Returns:
+        The path `out`.
+    """
     import h5py
     counts = dict(DEFAULT_COUNTS if counts is None else counts)
     box = box or DEFAULT_BOX
@@ -205,6 +226,7 @@ def generate(out, n_potentials=8192, counts=None, j_max=DEFAULT_J_MAX, r_max=DEF
 
 
 def main(argv=None):
+    """Command line of `generate`; `python -m phoenix.surrogate.data --help` lists the options."""
     ap = argparse.ArgumentParser(description="Make the Phoenix surrogate's training data with Agama.")
     ap.add_argument("--out", required=True, help="output HDF5 file")
     ap.add_argument("--n-potentials", type=int, default=8192)

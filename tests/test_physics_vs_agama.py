@@ -37,11 +37,13 @@ DISK = {"Rd": 3.0, "RsigR": 6.0, "RsigZ": 6.0, "sigmaR0_R0": 35.0, "sigmaz0_R0":
 
 @pytest.fixture(autouse=True)
 def float64():
+    """Runs every test of this module in float64."""
     with jax.enable_x64(True):
         yield
 
 
 def _agama(pot_params):
+    """Agama's version of the galaxy potential `pot_params` (units Msun, kpc, km/s)."""
     agama.setUnits(mass=1, length=1, velocity=1)
     return agama_potential([pot_params[k] for k in POTENTIAL_PARAM_NAMES])
 
