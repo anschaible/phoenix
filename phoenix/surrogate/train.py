@@ -147,7 +147,6 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gpus", type=int, default=1, help="GPUs to pick with autocvd (0: do not call it)")
     ap.add_argument("--max-potentials", type=int, default=None, help="use only the first N potentials (tests)")
-    ap.add_argument("--val-max-rows", type=int, default=400_000)
     ap.add_argument("--patience", type=int, default=0, help="stop after N epochs without improvement (0: never)")
     ap.add_argument("--matmul-precision", default="highest", choices=("default", "high", "highest"),
                     help="'highest' avoids TF32 on Ampere GPUs, which limits the accuracy")
@@ -191,10 +190,7 @@ def main(argv=None):
     feats = (feats - feat_mean) / feat_std
     component = d["component"]
     comp_names = json.loads(attrs["components"])
-
-    rng = np.random.default_rng(args.seed)
-    val_rows = idx["val"] if len(idx["val"]) <= args.val_max_rows else np.sort(
-        rng.choice(idx["val"], args.val_max_rows, replace=False))
+    val_rows = idx["val"]  # all of them: the evaluation is cheap next to an epoch of training
 
     dev = {k: jax.device_put(v) for k, v in (("feats", feats), ("aux", aux), ("target", target),
                                               ("scale", scale))}
