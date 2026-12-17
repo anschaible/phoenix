@@ -1,16 +1,19 @@
 """
-The toy galaxy of `optimization_toy_example.ipynb`: its configuration, error model, mock
-observations and fits, shared by the notebook and by the ensemble of noise realisations.
+The toy galaxies of `optimization_toy_example.ipynb` ("disk") and
+`optimization_toy_example_bulge.ipynb` ("bulge", with a larger bulge): their configuration, error
+model, mock observations and fits, shared by the notebooks and by the ensembles of noise
+realisations. The environment variable TOY_GALAXY selects the galaxy (default "disk").
 
 The ensemble is run in parallel processes from the command line (the notebook calls it):
 
     python toy_galaxy.py --setup output/toy_setup.json --out output/toy_ensemble \\
         --realisations 24 --seed-refits 8 --workers 12 --cores-per-worker 16 --first-core 16
 
-`--setup` is the JSON the notebook writes in Section 3 (the truth, the start and the error
-budget). Each worker is a separate process pinned to its own cores (the JAX CPU backend sizes
-its thread pool from every core it can see); finished realisations are skipped, so an
-interrupted run resumes where it stopped.
+`--setup` is the JSON the notebook writes in Section 2 (the truth, the start and the error
+budget; `output/toy_bulge_setup.json` for the second galaxy, whose workers it selects). Each
+worker is a separate process pinned to its own cores (the JAX CPU backend sizes its thread pool
+from every core it can see); finished realisations are skipped, so an interrupted run resumes
+where it stopped.
 """
 import argparse
 import json
@@ -47,17 +50,29 @@ if os.environ.get("TOY_QUICK"):  # a few-minute run of every cell, to check the 
     N, N_STEPS, N_MOCK, N_REALISATIONS, SOLVE_STEPS, PROPOSAL_REFRESH = 2_000, 3, 20_000, 2, (3, 3), 2
     N_SEED_REFITS = 1
 
-POT_NOMINAL = {"M_halo": 1e12, "a_halo": 20.0, "M_disk": 5e10, "a_disk": 3.0, "b_disk": 0.3,
-               "M_bulge": 1e10, "a_bulge": 1.0}
-DISK_NOMINAL = {"Rd": 3.0, "RsigR": 6.0, "RsigZ": 6.0, "sigmaR0_R0": 35.0, "sigmaz0_R0": 20.0}
-BULGE_NOMINAL = {"J0_spheroid": 100.0, "Gamma_spheroid": 1.5, "Beta_spheroid": 4.5,
-                 "eta_spheroid": 1.0}
+# The toy galaxies (nominal parameters, and those fitted): "disk" is the galaxy of
+# optimization_toy_example.ipynb, "bulge" that of optimization_toy_example_bulge.ipynb, which differs
+# only in the break action J0 of the bulge DF (3x larger: a larger bulge). The environment variable
+# TOY_GALAXY selects one (default "disk"); the ensemble's workers get it from the setup file.
+GALAXIES = {
+    "disk": dict(
+        pot={"M_halo": 1e12, "a_halo": 20.0, "M_disk": 5e10, "a_disk": 3.0, "b_disk": 0.3,
+             "M_bulge": 1e10, "a_bulge": 1.0},
+        disk={"Rd": 3.0, "RsigR": 6.0, "RsigZ": 6.0, "sigmaR0_R0": 35.0, "sigmaz0_R0": 20.0},
+        bulge={"J0_spheroid": 100.0, "Gamma_spheroid": 1.5, "Beta_spheroid": 4.5, "eta_spheroid": 1.0},
+        free=("M_halo", "a_halo", "M_disk", "a_disk", "b_disk", "M_bulge",
+              "Rd", "RsigR", "RsigZ", "sigmaR0_R0", "sigmaz0_R0", "J0_spheroid", "Beta_spheroid")),
+}
+GALAXIES["bulge"] = dict(GALAXIES["disk"], bulge=dict(GALAXIES["disk"]["bulge"], J0_spheroid=300.0))
+GALAXY = os.environ.get("TOY_GALAXY", "disk")
+if GALAXY not in GALAXIES:
+    raise ValueError(f"TOY_GALAXY={GALAXY!r}: not one of {sorted(GALAXIES)}")
+POT_NOMINAL, DISK_NOMINAL, BULGE_NOMINAL = (GALAXIES[GALAXY][g] for g in ("pot", "disk", "bulge"))
 GROUPS = (tuple(POT_NOMINAL), tuple(DISK_NOMINAL), tuple(BULGE_NOMINAL))
 
-# The baryonic potential is solved for self-consistency; these parameters are fitted.
+# The baryonic potential is solved for self-consistency; the FREE parameters are fitted.
 SOLVE = ("M_disk", "a_disk", "b_disk", "M_bulge", "a_bulge")
-FREE = ("M_halo", "a_halo", "M_disk", "a_disk", "b_disk", "M_bulge",
-        "Rd", "RsigR", "RsigZ", "sigmaR0_R0", "sigmaz0_R0", "J0_spheroid", "Beta_spheroid")
+FREE = GALAXIES[GALAXY]["free"]
 FROZEN = tuple(k for g in GROUPS for k in g if k not in FREE)
 # The start: every free parameter a factor 1.3 or 1/1.3 off, alternating
 FACTOR = {k: (1.3 if i % 2 == 0 else 1 / 1.3) for i, k in enumerate(FREE)}
@@ -177,6 +192,8 @@ def save_setup(path, truth, init, obs_errors, budget, mask, mass_floor, w_poisso
     # the configuration is part of the file, so changing it changes setup_hash and the ensemble reruns
     config = dict(N=N, N_STEPS=N_STEPS, LR=LR, PROPOSAL_REFRESH=PROPOSAL_REFRESH, N_MOCK=N_MOCK,
                   SN_PEAK=SN_PEAK, SN_MIN=SN_MIN, TAU=TAU, MAP_KW=MAP_KW, POISSON_KW=POISSON_KW)
+    if GALAXY != "disk":     # (the first galaxy's files predate GALAXY and stay as they were)
+        config["GALAXY"] = GALAXY
     Path(path).write_text(json.dumps({
         "config": config,
         "truth": truth, "init": init, "mass_floor": float(mass_floor), "w_poisson": float(w_poisson),
@@ -229,6 +246,9 @@ def _worker(args):
     result for this setup exists."""
     from phoenix.surrogate import PhoenixMapper
     mapper, setup, h = PhoenixMapper(), load_setup(args.setup), setup_hash(args.setup)
+    if setup["config"].get("GALAXY", "disk") != GALAXY:
+        raise RuntimeError(f"{args.setup} is a setup of galaxy {setup['config'].get('GALAXY', 'disk')!r}, "
+                           f"this worker runs {GALAXY!r}")
     for job in args.jobs:
         k, prior, seed = (int(v) for v in job.split(","))
         path = _job_path(args.out, k, bool(prior), seed)
@@ -260,6 +280,8 @@ def main(argv=None):
     jobs = [f"{k},{int(prior)},{seed}" for k, prior, seed in ensemble_jobs(args.realisations, args.seed_refits)]
     chunks = [jobs[w::args.workers] for w in range(args.workers)]
     taskset = shutil.which("taskset")
+    # the workers run the galaxy the setup was made for
+    env = dict(os.environ, TOY_GALAXY=json.loads(Path(args.setup).read_text())["config"].get("GALAXY", "disk"))
     procs = []
     for w, chunk in enumerate(c for c in chunks if c):
         cmd = [sys.executable, os.path.abspath(__file__), "--setup", args.setup, "--out", args.out,
@@ -267,7 +289,7 @@ def main(argv=None):
         first = args.first_core + w * args.cores_per_worker
         if taskset and first + args.cores_per_worker <= os.cpu_count():
             cmd = [taskset, "-c", f"{first}-{first + args.cores_per_worker - 1}"] + cmd
-        procs.append(subprocess.Popen(cmd))
+        procs.append(subprocess.Popen(cmd, env=env))
     failed = sum(p.wait() != 0 for p in procs)
     print(f"{len(load_ensemble(args.out, args.setup))} fits in {args.out}"
           + (f"; {failed} workers failed" if failed else ""))
