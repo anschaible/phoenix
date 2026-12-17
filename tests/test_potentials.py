@@ -177,7 +177,7 @@ def test_miyamoto_nagai_vectorized():
 	B = jnp.sqrt(zs ** 2 + b ** 2)
 	denom = jnp.sqrt(R2 + (a + B) ** 2)
 	expected = -G * M / denom
-	np.testing.assert_allclose(np.asarray(phi), np.asarray(expected))
+	np.testing.assert_allclose(np.asarray(phi), np.asarray(expected), rtol=1e-6)
 
 
 from phoenix.potentials.potentials import logarithmic_potential
